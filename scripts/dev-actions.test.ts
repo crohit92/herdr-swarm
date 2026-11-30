@@ -13,7 +13,8 @@ import {
   branchName,
   htmlToText,
   parseEnv,
-  nextTodoWiql,
+  readyWiql,
+  readProjectSettings,
   readProjectSettings,
   slugify,
   worktreePath,
@@ -44,20 +45,26 @@ describe("pure helpers", () => {
     expect(() => readProjectSettings({ AZURE_DEVOPS_ORG: "o", AZURE_DEVOPS_PROJECT: "p" })).toThrow("HERDR_DEV_INTERVAL_SECONDS is required");
     expect(() => readProjectSettings({ AZURE_DEVOPS_ORG: "o", AZURE_DEVOPS_PROJECT: "p", HERDR_DEV_INTERVAL_SECONDS: "10" })).toThrow("at least 30");
     const ok = readProjectSettings({ AZURE_DEVOPS_ORG: "o", AZURE_DEVOPS_PROJECT: "p", HERDR_DEV_INTERVAL_SECONDS: "60" });
-    expect(ok).toEqual({ intervalSeconds: 60, baseBranch: "main", maxAttempts: 3 });
+    expect(ok).toEqual({ intervalSeconds: 60, baseBranch: "main", maxAttempts: 3, maxItems: 1, readyState: "To Do" });
   });
 
   test("project settings: missing Azure keys are all named", () => {
     expect(() => readProjectSettings({ HERDR_DEV_INTERVAL_SECONDS: "60" })).toThrow("AZURE_DEVOPS_ORG is required; AZURE_DEVOPS_PROJECT is required");
   });
 
-  test("WIQL quotes the project name, takes only To Do, and orders by priority then id", () => {
-    const wiql = nextTodoWiql("Auto'mation");
+  test("WIQL quotes the project name and state, and orders by priority then id", () => {
+    const wiql = readyWiql("Auto'mation", "Ready");
     expect(wiql).toContain("[System.TeamProject] = 'Auto''mation'");
-    expect(wiql).toContain("[System.State] = 'To Do'");
+    expect(wiql).toContain("[System.State] = 'Ready'");
     expect(wiql).toContain("ORDER BY [Microsoft.VSTS.Common.Priority] ASC, [System.Id] ASC");
   });
 
+  test("project settings: max items and ready state come from the env, with defaults", () => {
+    const base = { AZURE_DEVOPS_ORG: "o", AZURE_DEVOPS_PROJECT: "p", HERDR_DEV_INTERVAL_SECONDS: "60" };
+    expect(readProjectSettings(base)).toMatchObject({ maxItems: 1, readyState: "To Do" });
+    expect(readProjectSettings({ ...base, HERDR_DEV_MAX_ITEMS: "3", HERDR_DEV_READY_STATE: "Ready" })).toMatchObject({ maxItems: 3, readyState: "Ready" });
+    expect(() => readProjectSettings({ ...base, HERDR_DEV_MAX_ITEMS: "0" })).toThrow("HERDR_DEV_MAX_ITEMS must be a positive integer");
+  });
   test("htmlToText strips tags and decodes entities", () => {
     expect(htmlToText("<div>Tom &amp; Jerry<br>x&lt;y</div>")).toBe("Tom & Jerry\nx<y");
   });

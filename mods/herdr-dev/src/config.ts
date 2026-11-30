@@ -19,6 +19,8 @@ export type ProjectSettings = {
   intervalSeconds: number;
   baseBranch: string;
   maxAttempts: number;
+  maxItems: number;
+  readyState: string;
 };
 
 // Throws an Error that names every missing or invalid key.
@@ -31,6 +33,9 @@ export function readProjectSettings(env: Record<string, string>): ProjectSetting
   const maxAttempts = env.HERDR_DEV_MAX_ATTEMPTS ? Number(env.HERDR_DEV_MAX_ATTEMPTS) : 3;
   if (!Number.isInteger(maxAttempts) || maxAttempts < 1) errors.push("HERDR_DEV_MAX_ATTEMPTS must be a positive integer");
 
+  const maxItems = env.HERDR_DEV_MAX_ITEMS ? Number(env.HERDR_DEV_MAX_ITEMS) : 1;
+  if (!Number.isInteger(maxItems) || maxItems < 1) errors.push("HERDR_DEV_MAX_ITEMS must be a positive integer");
+
   if (!env.AZURE_DEVOPS_ORG) errors.push("AZURE_DEVOPS_ORG is required");
   if (!env.AZURE_DEVOPS_PROJECT) errors.push("AZURE_DEVOPS_PROJECT is required");
 
@@ -39,5 +44,7 @@ export function readProjectSettings(env: Record<string, string>): ProjectSetting
     intervalSeconds: interval,
     baseBranch: env.HERDR_DEV_BASE_BRANCH || "main",
     maxAttempts,
+    maxItems,
+    readyState: env.HERDR_DEV_READY_STATE || "To Do",
   };
 }
