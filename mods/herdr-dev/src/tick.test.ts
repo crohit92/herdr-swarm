@@ -93,8 +93,8 @@ class FakeIo implements Io {
     this.trusted.push(worktree);
   }
 
-  setQueue(items: WorkItem[], fetchedAt = new Date(this.clock).toISOString()) {
-    this.files.set("work-items.json", { fetchedAt, project: "Automation", items } satisfies WorkItems);
+  setQueue(items: WorkItem[], fetchedAt = new Date(this.clock).toISOString(), inProgress: WorkItem[] = []) {
+    this.files.set("work-items.json", { fetchedAt, project: "Automation", items, inProgress } satisfies WorkItems);
   }
   setLoop(loop: Partial<LoopState>) {
     this.files.set("loop.json", { running: true, ...loop });
@@ -150,6 +150,15 @@ describe("loop control", () => {
     expect(io.invoked).toEqual(["dev-fetch-work-items"]);
     expect(r.outcome).toBe("refreshing the queue");
     expect(io.loop().pending?.kind).toBe("fetch");
+  });
+
+  test("the loop reads one To Do item and starts only that one, even when more are waiting", async () => {
+    const io = new FakeIo();
+    io.setQueue([todo(3, { priority: 1 })]);
+    io.setLoop({ lastJudgedFetchedAt: OLD });
+    await tick(io, PROJECT);
+    expect(io.invoked).toEqual(["dev-claim-work-item"]);
+    expect(io.requests.get("claim")).toEqual({ workItemId: 3 });
   });
 
   test("a queue older than 60 seconds is refetched; a recent one is judged without a fetch", async () => {
@@ -307,13 +316,15 @@ describe("picking and claiming", () => {
     expect(r.outcome).toBe("skipped: no To Do items");
   });
 
-  test("a mismatch is reported but does not stop a claim of another item", async () => {
+  test("a flagged item whose Azure state disagrees is reported, and blocks any new start", async () => {
     const io = new FakeIo();
-    io.setQueue([todo(1, { state: "Doing" }), todo(2)]);
+    io.setQueue([todo(2)], undefined, [todo(1, { state: "To Do" })]);
+    io.setFlag(flagAt(1, "doing", T0));
     io.setLoop({ lastJudgedFetchedAt: OLD });
     await tick(io, PROJECT);
     expect(io.notices().some((n) => n.key === "mismatch:1" && n.kind === "mismatch")).toBe(true);
-    expect(io.flag(2)?.status).toBe("claiming");
+    expect(io.flag(2)).toBeUndefined();
+    expect(io.invoked).toEqual([]);
   });
 
   test("an unreadable flag blocks the queue and is reported", async () => {
@@ -536,40 +547,41 @@ describe("hanging work", () => {
 });
 
 describe("mismatches", () => {
-  test("a flag in done whose item is To Do is reported", async () => {
+  test("a done flag is not re-checked against Azure, so no mismatch is raised for it", async () => {
     const io = new FakeIo();
     io.setQueue([todo(5, { state: "To Do" })]);
     io.setFlag(flagAt(5, "done", T0));
     io.setLoop({ lastJudgedFetchedAt: OLD });
     await tick(io, PROJECT);
-    expect(io.notices().find((n) => n.key === "mismatch:5")?.text).toContain('the flag is done but Azure says "To Do"');
+    expect(io.notices().some((n) => n.key === "mismatch:5")).toBe(false);
   });
 
-  test("a flag for an item no longer in the queue is reported", async () => {
+  test("a flag whose item was not read from Azure is reported", async () => {
     const io = new FakeIo();
     io.setQueue([]);
     io.setFlag(flagAt(5, "doing", T0));
     io.setLoop({ lastJudgedFetchedAt: OLD });
     await tick(io, PROJECT);
-    expect(io.notices().find((n) => n.key === "mismatch:5")?.text).toContain("is not in the queue");
+    expect(io.notices().find((x) => x.key === "mismatch:5")?.text).toContain("was not read from Azure");
   });
 
-  test("an item past To Do with no flag is reported", async () => {
+  test("an unflagged item past To Do is not read, so it is not reported", async () => {
     const io = new FakeIo();
-    io.setQueue([todo(5, { state: "Doing" })]);
+    io.setQueue([]);
     io.setLoop({ lastJudgedFetchedAt: OLD });
     await tick(io, PROJECT);
-    expect(io.notices().find((n) => n.key === "mismatch:5")?.text).toContain("there is no flag for it");
+    expect(io.notices().some((x) => x.key.startsWith("mismatch:"))).toBe(false);
   });
 
   test("newly raised notices are returned so the UI can toast them once", async () => {
     const io = new FakeIo();
-    io.setQueue([todo(5, { state: "Doing" })]);
+    io.setQueue([], undefined, [todo(5, { state: "To Do" })]);
+    io.setFlag(flagAt(5, "doing", T0));
     io.setLoop({ lastJudgedFetchedAt: OLD });
     const first = await tick(io, PROJECT);
     expect(first.newNotices.map((n) => n.key)).toContain("mismatch:5");
     io.setLoop({ lastJudgedFetchedAt: OLD });
-    io.setQueue([todo(5, { state: "Doing" })], new Date(T0 + 1).toISOString());
+    io.setQueue([], new Date(T0 + 1).toISOString(), [todo(5, { state: "To Do" })]);
     const second = await tick(io, PROJECT);
     expect(second.newNotices.map((n) => n.key)).not.toContain("mismatch:5");
   });

@@ -245,22 +245,19 @@ async function judge(ctx: Ctx, items: WorkItems): Promise<TickResult> {
     if (flag) flags.set(id, flag);
   }
 
-  // Mismatches: report only.
-  const byId = new Map(items.items.map((i) => [i.id, i]));
+  // Mismatches: report only. Only flagged items that are not done are read from Azure,
+  // so a done flag is not re-checked, and an unflagged item past To Do is not seen.
+  const byId = new Map([...items.items, ...(items.inProgress ?? [])].map((i) => [i.id, i]));
   for (const flag of flags.values()) {
+    if (flag.status === "done") continue;
     const item = byId.get(flag.workItemId);
     if (!item) {
-      mismatch(ctx, flag.workItemId, `the flag is ${flag.status} but #${flag.workItemId} is not in the queue`);
+      mismatch(ctx, flag.workItemId, `the flag is ${flag.status} but #${flag.workItemId} was not read from Azure`);
       continue;
     }
     const expected = expectedStates(flag.status);
     if (!expected.includes(item.state)) {
       mismatch(ctx, flag.workItemId, `the flag is ${flag.status} but Azure says "${item.state}" (expected ${expected.join(" or ")})`);
-    }
-  }
-  for (const item of items.items) {
-    if (item.state !== "To Do" && !flags.has(item.id)) {
-      mismatch(ctx, item.id, `Azure says "${item.state}" but there is no flag for it`);
     }
   }
 

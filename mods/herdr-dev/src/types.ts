@@ -25,10 +25,12 @@ export type WorkItem = {
   description: string;
 };
 
+// items: at most one To Do item, the next to start. inProgress: flagged items that are not done.
 export type WorkItems = {
   fetchedAt: string;
   project: string;
   items: WorkItem[];
+  inProgress: WorkItem[];
 };
 
 export type ActiveProject = {

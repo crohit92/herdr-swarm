@@ -13,7 +13,7 @@ import {
   branchName,
   htmlToText,
   parseEnv,
-  queueWiql,
+  nextTodoWiql,
   readProjectSettings,
   slugify,
   worktreePath,
@@ -51,10 +51,11 @@ describe("pure helpers", () => {
     expect(() => readProjectSettings({ HERDR_DEV_INTERVAL_SECONDS: "60" })).toThrow("AZURE_DEVOPS_ORG is required; AZURE_DEVOPS_PROJECT is required");
   });
 
-  test("WIQL quotes the project name and limits states", () => {
-    const wiql = queueWiql("Auto'mation");
+  test("WIQL quotes the project name, takes only To Do, and orders by priority then id", () => {
+    const wiql = nextTodoWiql("Auto'mation");
     expect(wiql).toContain("[System.TeamProject] = 'Auto''mation'");
-    expect(wiql).toContain("IN ('To Do', 'Doing', 'Done')");
+    expect(wiql).toContain("[System.State] = 'To Do'");
+    expect(wiql).toContain("ORDER BY [Microsoft.VSTS.Common.Priority] ASC, [System.Id] ASC");
   });
 
   test("htmlToText strips tags and decodes entities", () => {

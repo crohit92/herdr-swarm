@@ -34,10 +34,13 @@ export type WorkItem = {
   description: string;
 };
 
+// items: at most one To Do item, the next one to start.
+// inProgress: the items that have a flag which is not done, read one by one by id.
 export type WorkItems = {
   fetchedAt: string;
   project: string;
   items: WorkItem[];
+  inProgress: WorkItem[];
 };
 
 export type ActiveProject = {
@@ -197,15 +200,14 @@ export function worktreePath(repoRoot: string, id: number): string {
 }
 
 // Azure WIQL for the mod's queue: my items in this project, in the three states.
-export function queueWiql(project: string): string {
+// IDs of the To Do items in the project, in start order: smallest priority number, then smallest id.
+// Azure's query returns every match, so the caller keeps only the first and reads that item alone.
+export function nextTodoWiql(project: string): string {
   const literal = `'${project.replace(/'/g, "''")}'`;
   return (
-    "SELECT [System.Id], [System.Title], [System.State], [System.WorkItemType], " +
-    "[System.Description], [System.Tags], [Microsoft.VSTS.Common.Priority] " +
-    "FROM WorkItems " +
-    `WHERE [System.AssignedTo] = @Me AND [System.TeamProject] = ${literal} ` +
-    "AND [System.State] IN ('To Do', 'Doing', 'Done') " +
-    "ORDER BY [System.ChangedDate] DESC"
+    "SELECT [System.Id] FROM WorkItems " +
+    `WHERE [System.AssignedTo] = @Me AND [System.TeamProject] = ${literal} AND [System.State] = 'To Do' ` +
+    "ORDER BY [Microsoft.VSTS.Common.Priority] ASC, [System.Id] ASC"
   );
 }
 
@@ -248,11 +250,20 @@ export const azure = {
     const r = await run(["az", "boards", "work-item", "update", "--id", String(id), "--state", state, "-o", "none"]);
     if (r.exitCode !== 0) throw new DevError(`az could not set work item ${id} to ${state}: ${r.stderr.trim()}`);
   },
-  async query(project: string): Promise<WorkItem[]> {
-    const r = await run(["az", "boards", "query", "--wiql", queueWiql(project), "--project", project, "-o", "json"]);
+  // The next To Do item, read by id. Undefined when none is waiting.
+  async nextToDo(project: string): Promise<WorkItem | undefined> {
+    const r = await run(["az", "boards", "query", "--wiql", nextTodoWiql(project), "--project", project, "-o", "json"]);
     if (r.exitCode !== 0) throw new DevError(`az boards query failed: ${r.stderr.trim()}`);
-    const rows = JSON.parse(r.stdout || "[]") as Array<{ id: number; fields: Record<string, unknown> }>;
-    return rows.map((row) => ({
+    const rows = JSON.parse(r.stdout || "[]") as Array<{ id: number }>;
+    if (rows.length === 0) return undefined;
+    return azure.show(rows[0]!.id);
+  },
+  // One work item by id, with the fields the loop uses.
+  async show(id: number): Promise<WorkItem> {
+    const r = await run(["az", "boards", "work-item", "show", "--id", String(id), "-o", "json"]);
+    if (r.exitCode !== 0) throw new DevError(`az could not read work item ${id}: ${r.stderr.trim()}`);
+    const row = JSON.parse(r.stdout) as { id: number; fields: Record<string, unknown> };
+    return {
       id: row.id,
       title: String(row.fields["System.Title"] ?? ""),
       type: String(row.fields["System.WorkItemType"] ?? ""),
@@ -260,7 +271,7 @@ export const azure = {
       priority: typeof row.fields["Microsoft.VSTS.Common.Priority"] === "number" ? (row.fields["Microsoft.VSTS.Common.Priority"] as number) : undefined,
       tags: String(row.fields["System.Tags"] ?? "").split(";").map((t) => t.trim()).filter(Boolean),
       description: htmlToText(String(row.fields["System.Description"] ?? "")),
-    }));
+    };
   },
 };
 
