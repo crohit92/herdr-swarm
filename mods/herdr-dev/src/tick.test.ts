@@ -152,6 +152,34 @@ describe("loop control", () => {
     expect(io.loop().pending?.kind).toBe("fetch");
   });
 
+  test("a queue older than 60 seconds is refetched; a recent one is judged without a fetch", async () => {
+    const stale = new FakeIo();
+    stale.setQueue([todo(3)], new Date(T0 - 120_000).toISOString());
+    stale.setLoop({ lastJudgedFetchedAt: OLD });
+    await tick(stale, PROJECT);
+    expect(stale.invoked).toEqual(["dev-fetch-work-items"]);
+
+    const recent = new FakeIo();
+    recent.setQueue([todo(3)], new Date(T0 - 20_000).toISOString());
+    recent.setLoop({ lastJudgedFetchedAt: OLD });
+    await tick(recent, PROJECT);
+    expect(recent.invoked).toEqual(["dev-claim-work-item"]);
+  });
+
+  test("a pending run or a starting agent asks for a check soon; an idle loop does not", async () => {
+    const io = new FakeIo();
+    io.setQueue([todo(3)]);
+    io.setLoop({ lastJudgedFetchedAt: OLD });
+    const claim = await tick(io, PROJECT);
+    expect(claim.followUp).toBe(true);
+
+    const idle = new FakeIo();
+    idle.setQueue([]);
+    idle.setLoop({ lastJudgedFetchedAt: OLD });
+    const none = await tick(idle, PROJECT);
+    expect(none.followUp).toBe(false);
+  });
+
   test("a run still running after 15 minutes is given up, and the loop carries on", async () => {
     const io = new FakeIo();
     io.setQueue([todo(3)]);
@@ -313,9 +341,9 @@ describe("claim, agent start and completion", () => {
     io.setQueue([todo(5, { title: "Fix login", description: "Redirect after login.", state: "Doing" })], new Date(T0 + 1000).toISOString());
     io.finishRun(claimLog, 0, '{"ok":true}');
 
-    await tick(io, PROJECT); // afterRun: claim succeeded
+    // A finished claim continues into the next step in the same tick: the agent starts.
+    const r = await tick(io, PROJECT);
     expect(io.notices().some((n) => n.key === "claim:5")).toBe(false);
-    const r = await tick(io, PROJECT); // queue is fresh: judge starts the agent
     expect(r.outcome).toBe("started the agent for #5");
     expect(io.trusted).toEqual(["/code/herdr-swarm-worktrees/wi-5"]);
     expect(io.panes.length).toBe(1);
@@ -459,6 +487,7 @@ describe("hanging work", () => {
     io.agents.set("wi-5", "idle");
     io.setLoop({ lastJudgedFetchedAt: OLD });
     io.clock = T0 + GRACE_MS - 1000;
+    io.setQueue([todo(5, { state: "Doing" })], new Date(io.clock).toISOString());
     const early = await tick(io, PROJECT);
     expect(io.invoked).toEqual([]);
     expect(early.outcome).toBe("waiting: #5 doing");

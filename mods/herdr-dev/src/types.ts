@@ -104,6 +104,9 @@ export type TickResult = {
   stop: boolean;
   notices: Notice[];
   newNotices: Notice[];
+  // True when the loop is waiting on a run or an agent step that needs a check soon,
+  // so the timer checks again shortly instead of waiting for the full interval.
+  followUp: boolean;
 };
 
 // Everything the tick logic needs from the outside world. The real implementation
@@ -147,4 +150,5 @@ export type Prims = {
   };
   run(argv: string[], timeoutMs: number): Promise<{ exitCode: number; stdout: string; stderr: string }>;
   every(ms: number, fn: () => void): () => void;
+  after(ms: number, fn: () => void): () => void;
 };

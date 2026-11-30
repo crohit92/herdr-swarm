@@ -26,6 +26,7 @@ export const CLAIM_TIMEOUT_MS = 5 * 60_000; // a claim that has not finished is 
 export const FINISH_RETRY_MS = 10 * 60_000; // a finish that has not finished is retried
 export const RUN_LOOKUP_TIMEOUT_MS = 2 * 60_000; // a run missing from the plugin log is given up
 export const RUN_STALL_TIMEOUT_MS = 15 * 60_000; // a run still "running" after this long is given up
+export const QUEUE_MAX_AGE_MS = 60_000; // the queue is refetched only when older than this
 
 export const ACTIONS = {
   fetch: "dev-fetch-work-items",
@@ -41,6 +42,8 @@ type Ctx = {
   notices: Notice[];
   previous: Notice[];
   now: number;
+  // Set when an agent step is waiting on something that should be checked soon.
+  followUp: boolean;
 };
 
 // How many notices the pane keeps. Older info lines drop off first.
@@ -98,10 +101,10 @@ export async function tick(io: Io, project: ActiveProject): Promise<TickResult> 
   loop.lastTickAt = new Date(now).toISOString();
 
   if (!loop.running) {
-    return { outcome: "stopped", stop: true, notices: previous, newNotices: [] };
+    return { outcome: "stopped", stop: true, notices: previous, newNotices: [], followUp: false };
   }
 
-  const ctx: Ctx = { io, project, loop, notices: previous, previous, now };
+  const ctx: Ctx = { io, project, loop, notices: previous, previous, now, followUp: false };
 
   if (loop.pending) {
     const pending = loop.pending;
@@ -125,12 +128,16 @@ export async function tick(io: Io, project: ActiveProject): Promise<TickResult> 
       return save(ctx, `waiting for ${pending.kind}`);
     } else {
       loop.pending = undefined;
-      const outcome = await afterRun(ctx, pending, run);
-      return save(ctx, outcome);
+      const runOutcome = await afterRun(ctx, pending, run);
+      // A run that just finished does not wait for the next tick: continue into the next step.
+      if (!loop.running) return save(ctx, runOutcome);
     }
   }
 
-  if (!(await freshQueue(io, loop))) {
+  // Refetch only when the queue is missing or older than QUEUE_MAX_AGE_MS.
+  const items = await io.readJson<WorkItems>("work-items.json");
+  const age = items ? now - Date.parse(items.fetchedAt) : Number.POSITIVE_INFINITY;
+  if (!items || !(age <= QUEUE_MAX_AGE_MS)) {
     loop.pending = {
       kind: "fetch",
       logId: await io.invokeAction(ACTIONS.fetch),
@@ -139,17 +146,7 @@ export async function tick(io: Io, project: ActiveProject): Promise<TickResult> 
     return save(ctx, "refreshing the queue");
   }
 
-  const items = await io.readJson<WorkItems>("work-items.json");
-  if (!items) return save(ctx, "no queue yet");
-
   return judge(ctx, items);
-}
-
-// The queue is fresh when its fetch is newer than the last one judged.
-async function freshQueue(io: Io, loop: LoopState): Promise<boolean> {
-  const items = await io.readJson<WorkItems>("work-items.json");
-  if (!items) return false;
-  return items.fetchedAt > (loop.lastJudgedFetchedAt ?? "");
 }
 
 // The full output of a failed action run, on one line for the notice. Stderr comes
@@ -345,6 +342,8 @@ async function handleDoing(ctx: Ctx, flag: Flag, item: WorkItem | undefined): Pr
   const record = recordRead && recordRead.closedAt === undefined ? recordRead : undefined;
 
   if (!record) return startAgent(ctx, flag, item);
+  // Until the prompt is in, the agent is starting: check again soon.
+  if (!record.promptSent) ctx.followUp = true;
 
   const status: AgentStatus | undefined = await io.agentStatus(record.agentName);
   const result = await io.readJson<AgentResult>(`results/wi-${id}.json`);
@@ -445,6 +444,7 @@ async function startAgent(ctx: Ctx, flag: Flag, item: WorkItem | undefined): Pro
     promptSent: false,
   } satisfies AgentRecord);
   await io.writeJson(`flags/wi-${id}.json`, { ...flag, agentName: name, updatedAt: new Date(ctx.now).toISOString() });
+  ctx.followUp = true;
   return `started the agent for #${id}`;
 }
 
@@ -536,5 +536,6 @@ async function save(ctx: Ctx, outcome: string): Promise<TickResult> {
     stop: !ctx.loop.running,
     notices: current,
     newNotices: current.filter((n) => !seen.has(n.key)),
+    followUp: ctx.loop.pending !== undefined || ctx.followUp,
   };
 }

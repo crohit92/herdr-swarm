@@ -12,6 +12,9 @@ export type Publish = (result: TickResult) => Promise<void>;
 let cancelTimer: (() => void) | undefined;
 let busy = false;
 
+// How soon to check again while a run or an agent step is pending.
+const FOLLOW_UP_MS = 5_000;
+
 export function stopTimer(): void {
   cancelTimer?.();
   cancelTimer = undefined;
@@ -51,10 +54,11 @@ export async function runOnce(prims: Prims, publish: Publish): Promise<void> {
     const result = await tick(makeIo(prims, project.stateDir), project);
     await publish(result);
     if (result.stop) stopTimer();
+    else if (result.followUp) prims.after(FOLLOW_UP_MS, () => void runOnce(prims, publish));
   } catch (err) {
     const text = `the tick failed: ${errorMessage(err)}`;
     const notice: Notice = { key: "tick-error", kind: "error", text };
-    await publish({ outcome: text, stop: false, notices: [notice], newNotices: [notice] });
+    await publish({ outcome: text, stop: false, notices: [notice], newNotices: [notice], followUp: false });
   } finally {
     busy = false;
   }
