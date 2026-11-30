@@ -12,6 +12,7 @@ import {
   archiveFlag,
   azure,
   fail,
+  loadActiveProject,
   readFlag,
   report,
   stateDir,
@@ -29,7 +30,8 @@ async function main(): Promise<void> {
   }
 
   await archiveFlag(dir, workItemId, reason || "reset");
-  if ((await azure.state(workItemId)) !== "To Do") await azure.setState(workItemId, "To Do");
+  const project = await loadActiveProject(dir);
+  if ((await azure.state(workItemId)) !== project.states.ready) await azure.setState(workItemId, project.states.ready);
   report({ ok: true, workItemId, status: "reset" });
 }
 

@@ -55,7 +55,7 @@ async function main(): Promise<void> {
 
   const prUrl = await findOrCreatePr(flag.worktree, flag.branch, project.baseBranch, await titleFor(dir, workItemId), workItemId);
 
-  if ((await azure.state(workItemId)) !== "Done") await azure.setState(workItemId, "Done");
+  if ((await azure.state(workItemId)) !== project.states.completed) await azure.setState(workItemId, project.states.completed);
 
   const next: Flag = { ...flag, status: "done", prUrl, updatedAt: new Date().toISOString() };
   await writeJson(paths.flag(dir, workItemId), next);

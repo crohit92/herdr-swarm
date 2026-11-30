@@ -17,6 +17,7 @@ import type {
   Notice,
   Pending,
   TickResult,
+  States,
   WorkItem,
   WorkItems,
 } from "./types";
@@ -255,7 +256,7 @@ async function judge(ctx: Ctx, items: WorkItems): Promise<TickResult> {
       mismatch(ctx, flag.workItemId, `the flag is ${flag.status} but #${flag.workItemId} was not read from Azure`);
       continue;
     }
-    const expected = expectedStates(flag.status, ctx.project.readyState);
+    const expected = expectedStates(flag.status, ctx.project.states);
     if (!expected.includes(item.state)) {
       mismatch(ctx, flag.workItemId, `the flag is ${flag.status} but Azure says "${item.state}" (expected ${expected.join(" or ")})`);
     }
@@ -275,8 +276,8 @@ async function judge(ctx: Ctx, items: WorkItems): Promise<TickResult> {
   }
 
   // Pick the next ready item. Smaller priority number wins, then smaller id.
-  const ready = items.items.filter((i) => i.state === ctx.project.readyState).sort(byPriority);
-  if (ready.length === 0) return save(ctx, `skipped: no ${ctx.project.readyState} items`);
+  const ready = items.items.filter((i) => i.state === ctx.project.states.ready).sort(byPriority);
+  if (ready.length === 0) return save(ctx, `skipped: no ${ctx.project.states.ready} items`);
 
   // The first ready item decides: if it already has a flag, nothing below it starts.
   const top = ready[0]!;
@@ -473,16 +474,17 @@ async function reset(ctx: Ctx, flag: Flag, reason: string): Promise<string> {
   return `resetting #${id}: ${reason}`;
 }
 
-function expectedStates(status: Flag["status"], readyState: string): string[] {
+// The Azure states a flag's item may be in, for each flag status.
+function expectedStates(status: Flag["status"], states: States): string[] {
   switch (status) {
     case "claiming":
-      return [readyState, "Doing"];
+      return [states.ready, states.inProgress];
     case "doing":
-      return ["Doing"];
+      return [states.inProgress];
     case "finishing":
-      return ["Doing", "Done"];
+      return [states.inProgress, states.completed];
     case "done":
-      return ["Done"];
+      return [states.completed];
   }
 }
 
@@ -498,7 +500,7 @@ function byPriority(a: WorkItem, b: WorkItem): number {
 }
 
 function emptyItem(id: number): WorkItem {
-  return { id, title: `work item ${id}`, type: "Task", state: "Doing", tags: [], description: "" };
+  return { id, title: `work item ${id}`, type: "Task", state: "", tags: [], description: "" };
 }
 
 function withNotice(list: Notice[], notice: Notice): Notice[] {

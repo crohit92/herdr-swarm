@@ -33,6 +33,14 @@ export type WorkItems = {
   inProgress: WorkItem[];
 };
 
+// The Azure state names for the four logical states, from the project's .env.
+export type States = {
+  notReady: string;
+  ready: string;
+  inProgress: string;
+  completed: string;
+};
+
 export type ActiveProject = {
   repoRoot: string;
   azureProject: string;
@@ -40,7 +48,7 @@ export type ActiveProject = {
   baseBranch: string;
   maxAttempts: number;
   maxItems: number;
-  readyState: string;
+  states: States;
   stateDir: string;
   startedAt: string;
 };

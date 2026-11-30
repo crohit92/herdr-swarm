@@ -45,10 +45,10 @@ async function main(): Promise<void> {
   let setDoing = false;
   try {
     const state = await azure.state(workItemId);
-    if (state !== "To Do") {
-      throw new DevError(`work item ${workItemId} is "${state}" in Azure, not "To Do"`);
+    if (state !== project.states.ready) {
+      throw new DevError(`work item ${workItemId} is "${state}" in Azure, not "${project.states.ready}"`);
     }
-    await azure.setState(workItemId, "Doing");
+    await azure.setState(workItemId, project.states.inProgress);
     setDoing = true;
 
     const branch = flag.branch ?? branchName(workItemId, item.title);
@@ -65,7 +65,7 @@ async function main(): Promise<void> {
     await writeJson(paths.flag(dir, workItemId), next);
     report({ ok: true, workItemId, branch, worktree });
   } catch (err) {
-    if (setDoing) await azure.setState(workItemId, "To Do").catch(() => undefined);
+    if (setDoing) await azure.setState(workItemId, project.states.ready).catch(() => undefined);
     const reason = err instanceof Error ? err.message : String(err);
     await archiveFlag(dir, workItemId, `claim failed: ${reason}`);
     throw err;

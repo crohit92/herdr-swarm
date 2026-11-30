@@ -15,12 +15,20 @@ export function parseEnv(text: string): Record<string, string> {
   return vars;
 }
 
+// The Azure state names for the four logical states. Each comes from the project's .env.
+export type States = {
+  notReady: string;
+  ready: string;
+  inProgress: string;
+  completed: string;
+};
+
 export type ProjectSettings = {
   intervalSeconds: number;
   baseBranch: string;
   maxAttempts: number;
   maxItems: number;
-  readyState: string;
+  states: States;
 };
 
 // Throws an Error that names every missing or invalid key.
@@ -36,6 +44,19 @@ export function readProjectSettings(env: Record<string, string>): ProjectSetting
   const maxItems = env.HERDR_DEV_MAX_ITEMS ? Number(env.HERDR_DEV_MAX_ITEMS) : 1;
   if (!Number.isInteger(maxItems) || maxItems < 1) errors.push("HERDR_DEV_MAX_ITEMS must be a positive integer");
 
+  // Each logical state needs the name of the Azure state it maps to. No defaults.
+  const stateKeys: Array<[keyof States, string]> = [
+    ["notReady", "HERDR_DEV_STATE_NOT_READY"],
+    ["ready", "HERDR_DEV_STATE_READY"],
+    ["inProgress", "HERDR_DEV_STATE_IN_PROGRESS"],
+    ["completed", "HERDR_DEV_STATE_COMPLETED"],
+  ];
+  const states = {} as States;
+  for (const [logical, key] of stateKeys) {
+    if (!env[key]) errors.push(`${key} is required (the Azure state name for ${logical})`);
+    else states[logical] = env[key];
+  }
+
   if (!env.AZURE_DEVOPS_ORG) errors.push("AZURE_DEVOPS_ORG is required");
   if (!env.AZURE_DEVOPS_PROJECT) errors.push("AZURE_DEVOPS_PROJECT is required");
 
@@ -45,6 +66,6 @@ export function readProjectSettings(env: Record<string, string>): ProjectSetting
     baseBranch: env.HERDR_DEV_BASE_BRANCH || "main",
     maxAttempts,
     maxItems,
-    readyState: env.HERDR_DEV_READY_STATE || "To Do",
+    states,
   };
 }

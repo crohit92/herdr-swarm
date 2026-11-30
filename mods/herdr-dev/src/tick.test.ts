@@ -11,7 +11,7 @@ const PROJECT: ActiveProject = {
   baseBranch: "main",
   maxAttempts: 3,
   maxItems: 1,
-  readyState: "To Do",
+  states: { notReady: "To Do", ready: "To Do", inProgress: "Doing", completed: "Done" },
   stateDir: "/state",
   startedAt: "2026-11-26T09:00:00Z",
 };
@@ -185,7 +185,7 @@ describe("loop control", () => {
     const io = new FakeIo();
     io.setQueue([todo(3, { state: "To Do" }), todo(4, { state: "Ready" })]);
     io.setLoop({ lastJudgedFetchedAt: OLD });
-    await tick(io, { ...PROJECT, readyState: "Ready" });
+    await tick(io, { ...PROJECT, states: { ...PROJECT.states, ready: "Ready" } });
     expect(io.requests.get("claim")).toEqual({ workItemId: 4 });
   });
 

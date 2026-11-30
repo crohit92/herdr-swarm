@@ -41,11 +41,19 @@ describe("pure helpers", () => {
     expect(env).toEqual({ A: "4", B: "two", C: "three" });
   });
 
+  const STATES_ENV = {
+    HERDR_DEV_STATE_NOT_READY: "To Do",
+    HERDR_DEV_STATE_READY: "Committed",
+    HERDR_DEV_STATE_IN_PROGRESS: "Doing",
+    HERDR_DEV_STATE_COMPLETED: "Done",
+  };
+  const STATES = { notReady: "To Do", ready: "Committed", inProgress: "Doing", completed: "Done" };
+
   test("project settings: interval is required and at least 30", () => {
-    expect(() => readProjectSettings({ AZURE_DEVOPS_ORG: "o", AZURE_DEVOPS_PROJECT: "p" })).toThrow("HERDR_DEV_INTERVAL_SECONDS is required");
-    expect(() => readProjectSettings({ AZURE_DEVOPS_ORG: "o", AZURE_DEVOPS_PROJECT: "p", HERDR_DEV_INTERVAL_SECONDS: "10" })).toThrow("at least 30");
-    const ok = readProjectSettings({ AZURE_DEVOPS_ORG: "o", AZURE_DEVOPS_PROJECT: "p", HERDR_DEV_INTERVAL_SECONDS: "60" });
-    expect(ok).toEqual({ intervalSeconds: 60, baseBranch: "main", maxAttempts: 3, maxItems: 1, readyState: "To Do" });
+    expect(() => readProjectSettings({ AZURE_DEVOPS_ORG: "o", AZURE_DEVOPS_PROJECT: "p", ...STATES_ENV })).toThrow("HERDR_DEV_INTERVAL_SECONDS is required");
+    expect(() => readProjectSettings({ AZURE_DEVOPS_ORG: "o", AZURE_DEVOPS_PROJECT: "p", HERDR_DEV_INTERVAL_SECONDS: "10", ...STATES_ENV })).toThrow("at least 30");
+    const ok = readProjectSettings({ AZURE_DEVOPS_ORG: "o", AZURE_DEVOPS_PROJECT: "p", HERDR_DEV_INTERVAL_SECONDS: "60", ...STATES_ENV });
+    expect(ok).toEqual({ intervalSeconds: 60, baseBranch: "main", maxAttempts: 3, maxItems: 1, states: STATES });
   });
 
   test("project settings: missing Azure keys are all named", () => {
@@ -59,11 +67,17 @@ describe("pure helpers", () => {
     expect(wiql).toContain("ORDER BY [Microsoft.VSTS.Common.Priority] ASC, [System.Id] ASC");
   });
 
-  test("project settings: max items and ready state come from the env, with defaults", () => {
-    const base = { AZURE_DEVOPS_ORG: "o", AZURE_DEVOPS_PROJECT: "p", HERDR_DEV_INTERVAL_SECONDS: "60" };
-    expect(readProjectSettings(base)).toMatchObject({ maxItems: 1, readyState: "To Do" });
-    expect(readProjectSettings({ ...base, HERDR_DEV_MAX_ITEMS: "3", HERDR_DEV_READY_STATE: "Ready" })).toMatchObject({ maxItems: 3, readyState: "Ready" });
+  test("project settings: max items defaults to 1; each state is required and comes from the env", () => {
+    const base = { AZURE_DEVOPS_ORG: "o", AZURE_DEVOPS_PROJECT: "p", HERDR_DEV_INTERVAL_SECONDS: "60", ...STATES_ENV };
+    expect(readProjectSettings(base)).toMatchObject({ maxItems: 1, states: STATES });
+    expect(readProjectSettings({ ...base, HERDR_DEV_MAX_ITEMS: "3" })).toMatchObject({ maxItems: 3 });
     expect(() => readProjectSettings({ ...base, HERDR_DEV_MAX_ITEMS: "0" })).toThrow("HERDR_DEV_MAX_ITEMS must be a positive integer");
+  });
+
+  test("project settings: a missing state name is reported by its key", () => {
+    const base = { AZURE_DEVOPS_ORG: "o", AZURE_DEVOPS_PROJECT: "p", HERDR_DEV_INTERVAL_SECONDS: "60" };
+    expect(() => readProjectSettings(base)).toThrow("HERDR_DEV_STATE_NOT_READY is required");
+    expect(() => readProjectSettings(base)).toThrow("HERDR_DEV_STATE_COMPLETED is required");
   });
   test("htmlToText strips tags and decodes entities", () => {
     expect(htmlToText("<div>Tom &amp; Jerry<br>x&lt;y</div>")).toBe("Tom & Jerry\nx<y");
@@ -181,6 +195,8 @@ esac
       intervalSeconds: 60,
       baseBranch: "main",
       maxAttempts: 3,
+      maxItems: 1,
+      states: { notReady: "To Do", ready: "To Do", inProgress: "Doing", completed: "Done" },
       stateDir: stateDirPath,
       startedAt: new Date().toISOString(),
     });

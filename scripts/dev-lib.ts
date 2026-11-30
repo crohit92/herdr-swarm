@@ -43,6 +43,14 @@ export type WorkItems = {
   inProgress: WorkItem[];
 };
 
+// The Azure state names for the four logical states. Each comes from the project's .env.
+export type States = {
+  notReady: string;
+  ready: string;
+  inProgress: string;
+  completed: string;
+};
+
 export type ActiveProject = {
   repoRoot: string;
   azureProject: string;
@@ -50,7 +58,7 @@ export type ActiveProject = {
   baseBranch: string;
   maxAttempts: number;
   maxItems: number;
-  readyState: string;
+  states: States;
   stateDir: string;
   startedAt: string;
 };
@@ -171,13 +179,26 @@ export function readProjectSettings(env: Record<string, string>): Omit<ActivePro
   if (!env.AZURE_DEVOPS_ORG) errors.push("AZURE_DEVOPS_ORG is required");
   if (!env.AZURE_DEVOPS_PROJECT) errors.push("AZURE_DEVOPS_PROJECT is required");
 
+  // Each logical state needs the name of the Azure state it maps to. No defaults.
+  const stateKeys: Array<[keyof States, string]> = [
+    ["notReady", "HERDR_DEV_STATE_NOT_READY"],
+    ["ready", "HERDR_DEV_STATE_READY"],
+    ["inProgress", "HERDR_DEV_STATE_IN_PROGRESS"],
+    ["completed", "HERDR_DEV_STATE_COMPLETED"],
+  ];
+  const states = {} as States;
+  for (const [logical, key] of stateKeys) {
+    if (!env[key]) errors.push(`${key} is required (the Azure state name for ${logical})`);
+    else states[logical] = env[key];
+  }
+
   if (errors.length > 0) throw new DevError(errors.join("; "));
   return {
     intervalSeconds: interval,
     baseBranch: env.HERDR_DEV_BASE_BRANCH || "main",
     maxAttempts,
     maxItems,
-    readyState: env.HERDR_DEV_READY_STATE || "To Do",
+    states,
   };
 }
 
@@ -254,7 +275,7 @@ export const azure = {
     if (r.exitCode !== 0) throw new DevError(`az could not read work item ${id}: ${r.stderr.trim()}`);
     return r.stdout.trim();
   },
-  async setState(id: number, state: "To Do" | "Doing" | "Done"): Promise<void> {
+  async setState(id: number, state: string): Promise<void> {
     const r = await run(["az", "boards", "work-item", "update", "--id", String(id), "--state", state, "-o", "none"]);
     if (r.exitCode !== 0) throw new DevError(`az could not set work item ${id} to ${state}: ${r.stderr.trim()}`);
   },
