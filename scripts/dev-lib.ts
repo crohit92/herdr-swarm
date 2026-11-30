@@ -315,3 +315,55 @@ export function fail(message: string): never {
   process.exit(1);
 }
 
+
+// Brings the main checkout up to date with the base branch before a new item starts.
+// Refuses when tracked files have changes, so nothing in the checkout is lost.
+// Untracked files (such as a local .env) do not block it.
+export async function syncBase(repoRoot: string, base: string): Promise<void> {
+  const status = await run(["git", "status", "--porcelain", "--untracked-files=no"], repoRoot);
+  if (status.exitCode !== 0) throw new DevError(`git status failed in ${repoRoot}: ${status.stderr.trim()}`);
+  if (status.stdout.trim() !== "") {
+    throw new DevError(`the checkout at ${repoRoot} has uncommitted changes; commit or discard them before the next item starts`);
+  }
+  const checkout = await run(["git", "checkout", base], repoRoot);
+  if (checkout.exitCode !== 0) throw new DevError(`git checkout ${base} failed: ${checkout.stderr.trim()}`);
+  const pull = await run(["git", "pull", "--ff-only", "origin", base], repoRoot);
+  if (pull.exitCode !== 0) throw new DevError(`git pull --ff-only origin ${base} failed: ${(pull.stderr || pull.stdout).trim()}`);
+}
+
+// Every flag in the state directory.
+export async function listFlags(dir: string): Promise<Flag[]> {
+  const names = await listJsonFiles(paths.flagsDir(dir));
+  const flags: Flag[] = [];
+  for (const name of names) {
+    const flag = await readJson<Flag>(join(paths.flagsDir(dir), name));
+    if (flag) flags.push(flag);
+  }
+  return flags;
+}
+
+// Removes the worktrees and local branches of completed items. A worktree is removed only
+// when git reports it clean; a branch is deleted only when merged into the checked-out base.
+// Anything else is kept and reported. Returns one line per action, for the output.
+export async function removeCompleted(repoRoot: string, flags: Flag[]): Promise<string[]> {
+  const notes: string[] = [];
+  for (const flag of flags.filter((f) => f.status === "done")) {
+    if (flag.worktree && (await Bun.file(join(flag.worktree, ".git")).exists())) {
+      const removed = await run(["git", "worktree", "remove", flag.worktree], repoRoot);
+      notes.push(
+        removed.exitCode === 0
+          ? `removed worktree ${flag.worktree}`
+          : `kept worktree ${flag.worktree}: ${(removed.stderr || removed.stdout).trim()}`,
+      );
+    }
+    if (flag.branch) {
+      const deleted = await run(["git", "branch", "-d", flag.branch], repoRoot);
+      notes.push(
+        deleted.exitCode === 0
+          ? `deleted branch ${flag.branch}`
+          : `kept branch ${flag.branch}: not merged or still in use`,
+      );
+    }
+  }
+  return notes;
+}

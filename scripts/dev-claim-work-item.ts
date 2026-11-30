@@ -5,6 +5,8 @@
 //   1. checks the item is still To Do in Azure,
 //   2. sets it to Doing,
 //   3. creates the worktree and branch from a fresh origin/<base> (or reuses them),
+//      after the main checkout has been checked out to <base> and pulled, and after
+//      the worktrees and branches of completed items have been removed,
 //   4. moves the flag to "doing".
 // On any failure it puts Azure back to To Do where it changed it, archives the
 // claiming flag with the reason, and exits 1.
@@ -14,6 +16,9 @@ import {
   archiveFlag,
   azure,
   branchName,
+  listFlags,
+  removeCompleted,
+  syncBase,
   fail,
   loadActiveProject,
   paths,
@@ -42,6 +47,18 @@ async function main(): Promise<void> {
   const item = items.find((i) => i.id === workItemId);
   if (!item) throw new DevError(`work item ${workItemId} is not in the fetched list`);
 
+  // Before the item starts: the main checkout moves to the latest base, and finished
+  // items are cleaned up. Any failure here stops the claim before Azure is changed.
+  let cleanup: string[];
+  try {
+    await syncBase(project.repoRoot, project.baseBranch);
+    cleanup = await removeCompleted(project.repoRoot, await listFlags(dir));
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    await archiveFlag(dir, workItemId, `sync failed: ${reason}`);
+    throw err;
+  }
+
   let setDoing = false;
   try {
     const state = await azure.state(workItemId);
@@ -63,7 +80,7 @@ async function main(): Promise<void> {
       updatedAt: new Date().toISOString(),
     };
     await writeJson(paths.flag(dir, workItemId), next);
-    report({ ok: true, workItemId, branch, worktree });
+    report({ ok: true, workItemId, branch, worktree, cleanup });
   } catch (err) {
     if (setDoing) await azure.setState(workItemId, project.states.ready).catch(() => undefined);
     const reason = err instanceof Error ? err.message : String(err);

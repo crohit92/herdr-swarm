@@ -226,6 +226,56 @@ esac
     expect(existsSync(paths.request(stateDirPath, "claim"))).toBe(false);
   });
 
+  test("claim: the checkout moves to main and pulls the latest before the item starts", async () => {
+    await git(repo, "checkout", "-b", "other-work");
+    // Another clone pushes a newer commit to origin/main.
+    const other = join(root, "other-clone");
+    await git(root, "clone", join(root, "origin.git"), other);
+    await writeFile(join(other, "newer.txt"), "newer\n");
+    await git(other, "add", ".");
+    await git(other, "commit", "-m", "newer work on main");
+    await git(other, "push", "origin", "main");
+
+    await writeJson(paths.flag(stateDirPath, 5), { workItemId: 5, status: "claiming", attempt: 1, startedAt: "t", updatedAt: "t" });
+    await writeJson(paths.request(stateDirPath, "claim"), { workItemId: 5 });
+
+    const r = await runAction("dev-claim-work-item.ts");
+    expect(r.exitCode).toBe(0);
+    expect(await git(repo, "rev-parse", "--abbrev-ref", "HEAD")).toBe("main");
+    expect(await git(repo, "log", "-1", "--format=%s", "main")).toBe("newer work on main");
+  });
+
+  test("claim: a checkout with tracked changes stops the claim before Azure is changed", async () => {
+    await git(repo, "checkout", "-b", "dirty-work");
+    await writeFile(join(repo, "README.md"), "changed locally\n");
+    await writeJson(paths.flag(stateDirPath, 5), { workItemId: 5, status: "claiming", attempt: 1, startedAt: "t", updatedAt: "t" });
+    await writeJson(paths.request(stateDirPath, "claim"), { workItemId: 5 });
+
+    const r = await runAction("dev-claim-work-item.ts");
+    expect(r.exitCode).toBe(1);
+    expect(r.stderr).toContain("uncommitted changes");
+    expect(await azState(5)).toBe("To Do");
+    expect(existsSync(paths.flag(stateDirPath, 5))).toBe(false);
+    expect(await attemptsSoFar(stateDirPath, 5)).toBe(1);
+  });
+
+  test("claim: a completed item's worktree and merged branch are removed", async () => {
+    const oldWorktree = worktreePath(repo, 4);
+    await git(repo, "worktree", "add", "-b", "feature/wi-4-old", oldWorktree, "origin/main");
+    await writeJson(paths.flag(stateDirPath, 4), {
+      workItemId: 4, status: "done", attempt: 1, branch: "feature/wi-4-old", worktree: oldWorktree, startedAt: "t", updatedAt: "t",
+    });
+    await writeJson(paths.flag(stateDirPath, 5), { workItemId: 5, status: "claiming", attempt: 1, startedAt: "t", updatedAt: "t" });
+    await writeJson(paths.request(stateDirPath, "claim"), { workItemId: 5 });
+
+    const r = await runAction("dev-claim-work-item.ts");
+    expect(r.exitCode).toBe(0);
+    expect(existsSync(oldWorktree)).toBe(false);
+    expect(await git(repo, "branch", "--list", "feature/wi-4-old")).toBe("");
+    expect(r.stdout).toContain("removed worktree");
+    expect(r.stdout).toContain("deleted branch feature/wi-4-old");
+  });
+
   test("claim: an item that is not To Do is archived and nothing changes", async () => {
     await writeFile(join(root, "state-5"), "Doing\n");
     await writeJson(paths.flag(stateDirPath, 5), { workItemId: 5, status: "claiming", attempt: 1, startedAt: "t", updatedAt: "t" });
