@@ -14,6 +14,8 @@ declare module "claude-code" {
     "herdr-dev": {
       notices: Shaped<Notice[]>;
       status: Shaped<string>;
+      pickNotices: Shaped<Notice[]>;
+      pickStatus: Shaped<string>;
     };
   }
 }
