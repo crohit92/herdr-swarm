@@ -109,6 +109,8 @@ export type TickResult = {
   // True when the loop is waiting on a run or an agent step that needs a check soon,
   // so the timer checks again shortly instead of waiting for the full interval.
   followUp: boolean;
+  // Seconds until the next tick, when there is one. Shown in the pane.
+  nextInSeconds?: number;
 };
 
 // Everything the tick logic needs from the outside world. The real implementation

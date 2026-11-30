@@ -9,6 +9,7 @@ import { atom, read, update } from "claude-code";
 import type { Register } from "claude-code";
 import { armTimer, errorMessage, loadLoop, loadProject, projectIo, runOnce, startLoop, statusText, stopLoop } from "../src/loop";
 import { armPickTimer, pickStatusText, runPickOnce, startPick, stopPick, type PickTickResult } from "../src/pick";
+import { tickStatus } from "../src/status";
 import type { Notice, Prims, ScriptResult, TickResult } from "../src/types";
 
 // Each hook builds its own prims from its $ (the engine does not allow passing $ to helpers).
@@ -77,12 +78,12 @@ export const register: Register = on => {
     },
     };
     const publish = async (result: TickResult) => {
-      await update($, status, () => result.outcome);
+      await update($, status, () => tickStatus(result.outcome, Date.now(), result.nextInSeconds));
       await update($, notices, () => result.notices);
       for (const n of result.newNotices) $.ui.toast(`dev-build: ${n.text}`);
     };
     const publishPick = async (result: PickTickResult) => {
-      await update($, pickStatus, () => result.outcome);
+      await update($, pickStatus, () => tickStatus(result.outcome, Date.now(), result.nextInSeconds));
       await update($, pickNotices, () => result.notices);
       for (const n of result.newNotices) $.ui.toast(`dev-pick: ${n.text}`);
     };
@@ -171,7 +172,7 @@ export const register: Register = on => {
     },
     };
     const publish = async (result: TickResult) => {
-      await update($, status, () => result.outcome);
+      await update($, status, () => tickStatus(result.outcome, Date.now(), result.nextInSeconds));
       await update($, notices, () => result.notices);
       for (const n of result.newNotices) $.ui.toast(`dev-build: ${n.text}`);
     };
@@ -246,7 +247,7 @@ export const register: Register = on => {
     },
     };
     const publish = async (result: PickTickResult) => {
-      await update($, pickStatus, () => result.outcome);
+      await update($, pickStatus, () => tickStatus(result.outcome, Date.now(), result.nextInSeconds));
       await update($, pickNotices, () => result.notices);
       for (const n of result.newNotices) $.ui.toast(`dev-pick: ${n.text}`);
     };
@@ -273,7 +274,9 @@ export const register: Register = on => {
     const line = await read($, status);
     return (
       <Box flexDirection="column">
-        <Text>{line || "dev-build is not running. Run /dev-build start."}</Text>
+        {(line || "dev-build is not running. Run /dev-build start.").split("\n").map(l => (
+          <Text>{l}</Text>
+        ))}
         {list.length === 0 && <Text dimColor>No conflicts or mismatches.</Text>}
         {list.map(n => (
           <Text dimColor={n.kind === "info"}>
@@ -290,7 +293,9 @@ export const register: Register = on => {
     const line = await read($, pickStatus);
     return (
       <Box flexDirection="column">
-        <Text>{line || "dev-pick is not running. Run /dev-pick start."}</Text>
+        {(line || "dev-pick is not running. Run /dev-pick start.").split("\n").map(l => (
+          <Text>{l}</Text>
+        ))}
         {list.map(n => (
           <Text dimColor={n.kind === "info"}>
             {n.kind}: {n.text}
