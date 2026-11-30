@@ -28,10 +28,8 @@ export type ProjectSettings = {
   intervalSeconds: number;
   baseBranch: string;
   maxAttempts: number;
-  maxItems: number;
   states: States;
   pickIntervalSeconds: number;
-  readyBuffer: number;
 };
 
 // Throws an Error that names every missing or invalid key.
@@ -43,9 +41,6 @@ export function readProjectSettings(env: Record<string, string>): ProjectSetting
 
   const maxAttempts = env.HERDR_DEV_MAX_ATTEMPTS ? Number(env.HERDR_DEV_MAX_ATTEMPTS) : 3;
   if (!Number.isInteger(maxAttempts) || maxAttempts < 1) errors.push("HERDR_DEV_MAX_ATTEMPTS must be a positive integer");
-
-  const maxItems = env.HERDR_DEV_MAX_ITEMS ? Number(env.HERDR_DEV_MAX_ITEMS) : 1;
-  if (!Number.isInteger(maxItems) || maxItems < 1) errors.push("HERDR_DEV_MAX_ITEMS must be a positive integer");
 
   // Each logical state needs the name of the Azure state it maps to. No defaults.
   const stateKeys: Array<[keyof States, string]> = [
@@ -67,19 +62,15 @@ export function readProjectSettings(env: Record<string, string>): ProjectSetting
   if (!Number.isInteger(pickIntervalSeconds) || pickIntervalSeconds < 30) {
     errors.push("HERDR_DEV_PICK_INTERVAL_SECONDS must be an integer of at least 30");
   }
-  const readyBuffer = env.HERDR_DEV_READY_BUFFER ? Number(env.HERDR_DEV_READY_BUFFER) : 1;
-  if (!Number.isInteger(readyBuffer) || readyBuffer < 1) errors.push("HERDR_DEV_READY_BUFFER must be a positive integer");
 
   if (errors.length > 0) throw new Error(errors.join("; "));
   return {
     // The check above throws when it is missing, so this is never the empty fallback.
     azureOrg: env.AZURE_DEVOPS_ORG ?? "",
     pickIntervalSeconds,
-    readyBuffer,
     intervalSeconds: interval,
     baseBranch: env.HERDR_DEV_BASE_BRANCH || "main",
     maxAttempts,
-    maxItems,
     states,
   };
 }

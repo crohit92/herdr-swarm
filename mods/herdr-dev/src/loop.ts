@@ -89,11 +89,9 @@ export async function recordProject(prims: Prims): Promise<{ project: ActiveProj
     intervalSeconds: settings.intervalSeconds,
     baseBranch: settings.baseBranch,
     maxAttempts: settings.maxAttempts,
-    maxItems: settings.maxItems,
     states: settings.states,
     azureOrg: settings.azureOrg,
     pickIntervalSeconds: settings.pickIntervalSeconds,
-    readyBuffer: settings.readyBuffer,
     stateDir,
     startedAt: new Date().toISOString(),
   };

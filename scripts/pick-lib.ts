@@ -117,3 +117,18 @@ export function decidePick(input: PickInput): PickDecision {
     reason: `promote #${promote} to ${states.ready}`,
   };
 }
+
+// The pick gate: every PR the build loop opened must be merged before anything new is
+// promoted. A PR that is open, closed without merging, or whose state cannot be read
+// blocks. Returns the PRs that are not merged.
+export function unmergedPrs(
+  prs: Array<{ workItemId: number; prUrl: string }>,
+  prStates: Map<string, string | undefined>,
+): Array<{ workItemId: number; prUrl: string; state: string }> {
+  const blockers: Array<{ workItemId: number; prUrl: string; state: string }> = [];
+  for (const pr of prs) {
+    const state = prStates.get(pr.prUrl);
+    if (state !== "MERGED") blockers.push({ workItemId: pr.workItemId, prUrl: pr.prUrl, state: state ?? "unknown" });
+  }
+  return blockers;
+}

@@ -6,6 +6,7 @@
 //   - judges the queue and flags, and starts one next step.
 // It never blocks. Anything slow is an action run that a later tick checks.
 
+import { MAX_ITEMS } from "./limits";
 import type {
   ActiveProject,
   AgentRecord,
@@ -271,7 +272,7 @@ async function judge(ctx: Ctx, items: WorkItems): Promise<TickResult> {
   }
 
   // The hard limit: no more items start while the unfinished ones fill the limit.
-  if (inProgress.length >= ctx.project.maxItems) {
+  if (inProgress.length >= MAX_ITEMS) {
     return save(ctx, `waiting: ${inProgress.map((f) => `#${f.workItemId} ${f.status}`).join(", ")}`);
   }
 

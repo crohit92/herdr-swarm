@@ -1,24 +1,45 @@
 // Herdr action: dev-pick-work
 //
-// Looks at my not-ready items and moves at most one of them to the ready state, when
-// every predecessor is satisfied (completed, and its PR merged). Reads:
-//   - my items, in one query;
-//   - every dependency link in the project, in one call;
-//   - the state of any predecessor outside my items;
-//   - the PR state of each completed predecessor that the loop finished.
-// Writes at most one state change: the chosen item, only if it is still not ready.
+// Moves at most one not-ready item to the ready state, and only when:
+//   1. every PR the build loop has opened is merged (the pick gate), and
+//   2. the item's predecessors are satisfied (completed, with their PRs merged).
+// Reads: the recorded PRs, their states through gh, my items in one query, every
+// dependency link in the project in one call, and the states of predecessors outside
+// my items. Writes at most one state change, and only if the item is still not ready.
 // Pass --dry to see the decision without writing anything.
 // Writes pick-result.json in the state directory and prints one JSON line.
 
 import { join } from "node:path";
-import { DevError, azure, fail, listFlags, loadActiveProject, paths, report, stateDir, writeJson } from "./dev-lib";
-import { decidePick, type PickFlag } from "./pick-lib";
+import {
+  DevError,
+  READY_BUFFER,
+  azure,
+  fail,
+  listFlags,
+  loadActiveProject,
+  readOpenedPrs,
+  report,
+  stateDir,
+  writeJson,
+} from "./dev-lib";
+import { decidePick, unmergedPrs, type PickFlag } from "./pick-lib";
 
 const dir = stateDir();
 const dry = process.argv.includes("--dry");
 
-try {
+async function decide(): Promise<Record<string, unknown>> {
   const project = await loadActiveProject(dir);
+
+  // The pick gate first: nothing new is promoted while a build PR is not merged.
+  const prs = await readOpenedPrs(dir);
+  const prStates = new Map<string, string | undefined>();
+  for (const pr of prs) if (!prStates.has(pr.prUrl)) prStates.set(pr.prUrl, await azure.prState(pr.prUrl));
+  const blockers = unmergedPrs(prs, prStates);
+  if (blockers.length > 0) {
+    const waiting = blockers.map((b) => `#${b.workItemId} ${b.prUrl} (${b.state})`).join(", ");
+    return { promoted: null, reason: `waiting for ${blockers.length} build PR(s) to be merged: ${waiting}`, eligible: [], blocked: [] };
+  }
+
   const items = await azure.myItems(project.azureProject);
   const mine = new Set(items.map((i) => i.id));
   const links = await azure.dependencyLinks(project.azureOrg, project.azureProject, join(dir, "pick-query.json"));
@@ -36,43 +57,38 @@ try {
   const flags = new Map<number, PickFlag>();
   for (const flag of await listFlags(dir)) flags.set(flag.workItemId, { status: flag.status, prUrl: flag.prUrl });
 
-  const prState = new Map<string, string | undefined>();
-  for (const flag of flags.values()) {
-    if (flag.prUrl && !prState.has(flag.prUrl)) prState.set(flag.prUrl, await azure.prState(flag.prUrl));
-  }
-
   const decision = decidePick({
     items,
     links,
     externalStates,
     flags,
-    prState,
+    prState: prStates,
     states: project.states,
-    buffer: project.readyBuffer,
+    buffer: READY_BUFFER,
   });
 
-  let promoted: number | null = null;
-  let reason = decision.reason;
-  if (decision.promote !== undefined && !dry) {
-    const current = await azure.state(decision.promote);
-    if (current === project.states.notReady) {
-      await azure.setState(decision.promote, project.states.ready);
-      promoted = decision.promote;
-    } else {
-      reason = `#${decision.promote} changed to "${current}" before it could be promoted; nothing was written`;
-    }
-  } else if (decision.promote !== undefined && dry) {
-    reason = `dry run: would ${decision.reason}`;
+  if (decision.promote === undefined) {
+    return { promoted: null, reason: decision.reason, eligible: decision.eligible, blocked: decision.blocked };
   }
+  if (dry) {
+    return { promoted: null, reason: `dry run: would ${decision.reason}`, eligible: decision.eligible, blocked: decision.blocked };
+  }
+  const current = await azure.state(decision.promote);
+  if (current !== project.states.notReady) {
+    return {
+      promoted: null,
+      reason: `#${decision.promote} changed to "${current}" before it could be promoted; nothing was written`,
+      eligible: decision.eligible,
+      blocked: decision.blocked,
+    };
+  }
+  await azure.setState(decision.promote, project.states.ready);
+  return { promoted: decision.promote, reason: decision.reason, eligible: decision.eligible, blocked: decision.blocked };
+}
 
-  const result = {
-    at: new Date().toISOString(),
-    dry,
-    promoted,
-    reason,
-    eligible: decision.eligible,
-    blocked: decision.blocked,
-  };
+try {
+  const outcome = await decide();
+  const result = { at: new Date().toISOString(), dry, ...outcome };
   await writeJson(join(dir, "pick-result.json"), result);
   report({ ok: true, ...result });
 } catch (err) {

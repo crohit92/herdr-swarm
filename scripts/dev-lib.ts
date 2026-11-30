@@ -10,6 +10,11 @@ import { basename, dirname, join } from "node:path";
 
 export const PLUGIN_ID = "dev.automation";
 
+// Fixed limits. One item at a time: parallel items branch from the same main, and their PRs
+// conflict. The ready buffer is one for the same reason: a queued item goes stale.
+export const MAX_ITEMS = 1;
+export const READY_BUFFER = 1;
+
 export type FlagStatus = "claiming" | "doing" | "finishing" | "done";
 
 export type Flag = {
@@ -58,10 +63,8 @@ export type ActiveProject = {
   intervalSeconds: number;
   baseBranch: string;
   maxAttempts: number;
-  maxItems: number;
   states: States;
   pickIntervalSeconds: number;
-  readyBuffer: number;
   stateDir: string;
   startedAt: string;
 };
@@ -97,6 +100,29 @@ export async function readJson<T>(path: string): Promise<T | undefined> {
   } catch {
     throw new DevError(`unreadable file: ${path}`);
   }
+}
+
+// Every PR the build loop has opened, for the pick gate. Recorded by the finish step, and
+// also taken from any flag that has a PR, so PRs opened before this file existed count too.
+export type OpenedPr = { workItemId: number; prUrl: string; openedAt?: string };
+
+export async function readOpenedPrs(dir: string): Promise<OpenedPr[]> {
+  const recorded = (await readJson<OpenedPr[]>(join(dir, "opened-prs.json"))) ?? [];
+  const seen = new Set(recorded.map((p) => p.prUrl));
+  for (const flag of await listFlags(dir)) {
+    if (flag.prUrl && !seen.has(flag.prUrl)) {
+      recorded.push({ workItemId: flag.workItemId, prUrl: flag.prUrl });
+      seen.add(flag.prUrl);
+    }
+  }
+  return recorded;
+}
+
+export async function recordOpenedPr(dir: string, pr: OpenedPr): Promise<void> {
+  const recorded = await readOpenedPrs(dir);
+  if (recorded.some((p) => p.prUrl === pr.prUrl)) return;
+  recorded.push(pr);
+  await writeJson(join(dir, "opened-prs.json"), recorded);
 }
 
 // Writes JSON through a temporary file, so a reader never sees half a file.
@@ -167,7 +193,7 @@ export function parseEnv(text: string): Record<string, string> {
 }
 
 // Settings the mod needs from the target project's .env, with their rules.
-export function readProjectSettings(env: Record<string, string>): Omit<ActiveProject, "repoRoot" | "azureProject" | "stateDir" | "startedAt"> & { pickIntervalSeconds: number; readyBuffer: number } {
+export function readProjectSettings(env: Record<string, string>): Omit<ActiveProject, "repoRoot" | "azureProject" | "stateDir" | "startedAt"> & { pickIntervalSeconds: number } {
   const errors: string[] = [];
   const interval = Number(env.HERDR_DEV_INTERVAL_SECONDS);
   if (!env.HERDR_DEV_INTERVAL_SECONDS) errors.push("HERDR_DEV_INTERVAL_SECONDS is required");
@@ -175,9 +201,6 @@ export function readProjectSettings(env: Record<string, string>): Omit<ActivePro
 
   const maxAttempts = env.HERDR_DEV_MAX_ATTEMPTS ? Number(env.HERDR_DEV_MAX_ATTEMPTS) : 3;
   if (!Number.isInteger(maxAttempts) || maxAttempts < 1) errors.push("HERDR_DEV_MAX_ATTEMPTS must be a positive integer");
-
-  const maxItems = env.HERDR_DEV_MAX_ITEMS ? Number(env.HERDR_DEV_MAX_ITEMS) : 1;
-  if (!Number.isInteger(maxItems) || maxItems < 1) errors.push("HERDR_DEV_MAX_ITEMS must be a positive integer");
 
   if (!env.AZURE_DEVOPS_ORG) errors.push("AZURE_DEVOPS_ORG is required");
   if (!env.AZURE_DEVOPS_PROJECT) errors.push("AZURE_DEVOPS_PROJECT is required");
@@ -199,8 +222,6 @@ export function readProjectSettings(env: Record<string, string>): Omit<ActivePro
   if (!Number.isInteger(pickIntervalSeconds) || pickIntervalSeconds < 30) {
     errors.push("HERDR_DEV_PICK_INTERVAL_SECONDS must be an integer of at least 30");
   }
-  const readyBuffer = env.HERDR_DEV_READY_BUFFER ? Number(env.HERDR_DEV_READY_BUFFER) : 1;
-  if (!Number.isInteger(readyBuffer) || readyBuffer < 1) errors.push("HERDR_DEV_READY_BUFFER must be a positive integer");
 
   if (errors.length > 0) throw new DevError(errors.join("; "));
   return {
@@ -208,10 +229,8 @@ export function readProjectSettings(env: Record<string, string>): Omit<ActivePro
     intervalSeconds: interval,
     baseBranch: env.HERDR_DEV_BASE_BRANCH || "main",
     maxAttempts,
-    maxItems,
     states,
     pickIntervalSeconds,
-    readyBuffer,
   };
 }
 
