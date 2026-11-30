@@ -1,8 +1,7 @@
 // Herdr action: dev-fetch-work-items
 //
 // Reads the work the loop needs from Azure and writes work-items.json:
-//   items:      up to maxItems items in the ready state (HERDR_DEV_STATE_READY),
-//               in start order.
+//   items:      the next item in the ready state (HERDR_DEV_STATE_READY), one at a time.
 //   inProgress: each item that has a flag which is not done, read by id.
 // Done items are not read. Prints one JSON line with the state directory this action
 // ran with, so the mod can check it against its own.
@@ -12,6 +11,7 @@ import {
   DevError,
   azure,
   fail,
+  MAX_ITEMS,
   loadActiveProject,
   paths,
   readFlag,
@@ -33,7 +33,7 @@ async function flaggedIds(): Promise<number[]> {
 
 try {
   const project = await loadActiveProject(dir);
-  const ready = await azure.readyItems(project.azureProject, project.states.ready, project.maxItems);
+  const ready = await azure.readyItems(project.azureProject, project.states.ready, MAX_ITEMS);
   const inProgress: WorkItem[] = [];
   for (const id of await flaggedIds()) {
     const flag = await readFlag(dir, id);

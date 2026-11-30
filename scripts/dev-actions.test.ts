@@ -53,7 +53,7 @@ describe("pure helpers", () => {
     expect(() => readProjectSettings({ AZURE_DEVOPS_ORG: "o", AZURE_DEVOPS_PROJECT: "p", ...STATES_ENV })).toThrow("HERDR_DEV_INTERVAL_SECONDS is required");
     expect(() => readProjectSettings({ AZURE_DEVOPS_ORG: "o", AZURE_DEVOPS_PROJECT: "p", HERDR_DEV_INTERVAL_SECONDS: "10", ...STATES_ENV })).toThrow("at least 30");
     const ok = readProjectSettings({ AZURE_DEVOPS_ORG: "o", AZURE_DEVOPS_PROJECT: "p", HERDR_DEV_INTERVAL_SECONDS: "60", ...STATES_ENV });
-    expect(ok).toEqual({ azureOrg: "o", intervalSeconds: 60, baseBranch: "main", maxAttempts: 3, maxItems: 1, states: STATES, pickIntervalSeconds: 60, readyBuffer: 1 });
+    expect(ok).toEqual({ azureOrg: "o", intervalSeconds: 60, baseBranch: "main", maxAttempts: 3, states: STATES, pickIntervalSeconds: 60 });
   });
 
   test("project settings: missing Azure keys are all named", () => {
@@ -67,11 +67,10 @@ describe("pure helpers", () => {
     expect(wiql).toContain("ORDER BY [Microsoft.VSTS.Common.Priority] ASC, [System.Id] ASC");
   });
 
-  test("project settings: max items defaults to 1; each state is required and comes from the env", () => {
+  test("project settings: each state is required and comes from the env; the limits are fixed, not settings", () => {
     const base = { AZURE_DEVOPS_ORG: "o", AZURE_DEVOPS_PROJECT: "p", HERDR_DEV_INTERVAL_SECONDS: "60", ...STATES_ENV };
-    expect(readProjectSettings(base)).toMatchObject({ maxItems: 1, states: STATES });
-    expect(readProjectSettings({ ...base, HERDR_DEV_MAX_ITEMS: "3" })).toMatchObject({ maxItems: 3 });
-    expect(() => readProjectSettings({ ...base, HERDR_DEV_MAX_ITEMS: "0" })).toThrow("HERDR_DEV_MAX_ITEMS must be a positive integer");
+    expect(readProjectSettings(base)).toMatchObject({ states: STATES });
+    expect(readProjectSettings({ ...base, HERDR_DEV_MAX_ITEMS: "3" })).not.toHaveProperty("maxItems");
   });
 
   test("project settings: a missing state name is reported by its key", () => {
@@ -195,7 +194,6 @@ esac
       intervalSeconds: 60,
       baseBranch: "main",
       maxAttempts: 3,
-      maxItems: 1,
       states: { notReady: "To Do", ready: "To Do", inProgress: "Doing", completed: "Done" },
       stateDir: stateDirPath,
       startedAt: new Date().toISOString(),

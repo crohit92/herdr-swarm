@@ -139,3 +139,27 @@ describe("decidePick", () => {
     expect(d.blocked[0]?.reasons).toEqual(["already has a loop flag (doing)"]);
   });
 });
+
+import { unmergedPrs } from "./pick-lib";
+
+describe("unmergedPrs (the pick gate)", () => {
+  test("a merged PR does not block", () => {
+    const b = unmergedPrs([{ workItemId: 1, prUrl: "u1" }], new Map([["u1", "MERGED"]]));
+    expect(b).toEqual([]);
+  });
+
+  test("an open PR blocks, and names the item", () => {
+    const b = unmergedPrs([{ workItemId: 91, prUrl: "u91" }], new Map([["u91", "OPEN"]]));
+    expect(b).toEqual([{ workItemId: 91, prUrl: "u91", state: "OPEN" }]);
+  });
+
+  test("a closed PR that was not merged blocks", () => {
+    const b = unmergedPrs([{ workItemId: 5, prUrl: "u5" }], new Map([["u5", "CLOSED"]]));
+    expect(b[0]?.state).toBe("CLOSED");
+  });
+
+  test("a PR whose state cannot be read blocks as unknown", () => {
+    const b = unmergedPrs([{ workItemId: 5, prUrl: "u5" }], new Map([["u5", undefined]]));
+    expect(b[0]?.state).toBe("unknown");
+  });
+});

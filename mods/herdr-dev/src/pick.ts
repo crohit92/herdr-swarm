@@ -5,6 +5,7 @@
 // One action run at a time. The action writes pick-result.json; this file reads it once
 // the plugin log shows the run has finished.
 
+import { READY_BUFFER } from "./limits";
 import type { Io, Notice, Prims, RunResult } from "./types";
 import { makeIo } from "./io";
 import { runOutput } from "./tick";
@@ -163,7 +164,7 @@ export async function startPick(prims: Prims, publish: (r: PickTickResult) => Pr
   await io.writeJson("pick.json", { ...state, running: true, pending: undefined });
   armPickTimer(prims, project.pickIntervalSeconds, publish);
   void runPickOnce(prims, publish);
-  return `pick-work started: every ${project.pickIntervalSeconds}s for ${project.azureProject}. It moves at most ${project.readyBuffer} item(s) to ${project.states.ready} at a time.`;
+  return `pick-work started: every ${project.pickIntervalSeconds}s for ${project.azureProject}. It moves at most ${READY_BUFFER} item(s) to ${project.states.ready} at a time.`;
 }
 
 export async function stopPick(prims: Prims): Promise<string> {
@@ -183,7 +184,7 @@ export async function pickStatusText(prims: Prims): Promise<string> {
   const io = makeIo(prims, project.stateDir);
   const state = (await io.readJson<PickState>("pick.json")) ?? { running: false };
   const lines = [
-    `running: ${state.running ? "yes" : "no"}, every ${project.pickIntervalSeconds}s, buffer ${project.readyBuffer}`,
+    `running: ${state.running ? "yes" : "no"}, every ${project.pickIntervalSeconds}s, buffer ${READY_BUFFER}`,
     `last check: ${state.lastTickAt ?? "never"}, outcome: ${state.lastOutcome ?? "none"}`,
   ];
   const result = await io.readJson<PickResult>(PICK_RESULT_FILE);

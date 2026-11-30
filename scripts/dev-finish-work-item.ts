@@ -19,6 +19,7 @@ import {
   paths,
   readFlag,
   readJson,
+  recordOpenedPr,
   report,
   run,
   stateDir,
@@ -55,6 +56,7 @@ async function main(): Promise<void> {
 
   const prUrl = await findOrCreatePr(flag.worktree, flag.branch, project.baseBranch, await titleFor(dir, workItemId), workItemId);
 
+  await recordOpenedPr(dir, { workItemId, prUrl, openedAt: new Date().toISOString() });
   if ((await azure.state(workItemId)) !== project.states.completed) await azure.setState(workItemId, project.states.completed);
 
   const next: Flag = { ...flag, status: "done", prUrl, updatedAt: new Date().toISOString() };
