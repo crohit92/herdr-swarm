@@ -46,7 +46,6 @@ const result = (over: Partial<PickResult> = {}): PickResult => ({
   promoted: null,
   reason: "nothing can start yet. #5: waiting on predecessor #4 (Doing)",
   eligible: [],
-  unverified: [],
   blocked: [],
   ...over,
 });

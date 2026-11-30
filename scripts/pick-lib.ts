@@ -1,9 +1,9 @@
 // Decides which not-ready item may move to ready. Pure: no I/O.
 //
 // A candidate is eligible only when every predecessor is satisfied:
-//   - a predecessor in the completed state is satisfied when its PR is merged;
-//   - a completed predecessor with no loop flag or no PR URL (finished outside
-//     the loop) cannot be verified, so it is treated as satisfied and reported;
+//   - a predecessor in the completed state is satisfied only when its PR is merged;
+//   - a completed predecessor with no recorded PR (finished outside the loop, or
+//     the PR was never recorded) is a block: its PR must be merged first;
 //   - any other state is a block, and so is a PR whose state is unknown.
 // Among eligible candidates the one that unblocks the most not-ready successors
 // is chosen, then the smaller priority number, then the smaller id.
@@ -40,7 +40,6 @@ export type PickInput = {
 export type PickDecision = {
   promote?: number;
   eligible: number[];
-  unverified: number[]; // predecessors satisfied without a check
   blocked: Array<{ id: number; reasons: string[] }>;
   reason: string;
 };
@@ -53,7 +52,6 @@ export function decidePick(input: PickInput): PickDecision {
   if (readyCount >= buffer) {
     return {
       eligible: [],
-      unverified: [],
       blocked: [],
       reason: `the ready buffer is full: ${readyCount} item(s) already in ${states.ready} (limit ${buffer})`,
     };
@@ -61,11 +59,10 @@ export function decidePick(input: PickInput): PickDecision {
 
   const candidates = items.filter((i) => i.state === states.notReady);
   if (candidates.length === 0) {
-    return { eligible: [], unverified: [], blocked: [], reason: `nothing to pick: no items in ${states.notReady} are assigned to you` };
+    return { eligible: [], blocked: [], reason: `nothing to pick: no items in ${states.notReady} are assigned to you` };
   }
 
   const eligible: PickItem[] = [];
-  const unverifiedSet = new Set<number>();
   const blocked: Array<{ id: number; reasons: string[] }> = [];
 
   for (const candidate of candidates) {
@@ -85,7 +82,7 @@ export function decidePick(input: PickInput): PickDecision {
       }
       const predFlag = flags.get(link.pred);
       if (!predFlag || !predFlag.prUrl) {
-        unverifiedSet.add(link.pred);
+        reasons.push(`predecessor #${link.pred} is ${states.completed} but has no recorded PR; its PR must be merged first`);
         continue;
       }
       const pr = prState.get(predFlag.prUrl);
@@ -97,10 +94,9 @@ export function decidePick(input: PickInput): PickDecision {
     else eligible.push(candidate);
   }
 
-  const unverified = [...unverifiedSet].sort((a, b) => a - b);
   if (eligible.length === 0) {
     const first = blocked.slice(0, 3).map((b) => `#${b.id}: ${b.reasons.join("; ")}`).join(" | ");
-    return { eligible: [], unverified, blocked, reason: `nothing can start yet. ${first}` };
+    return { eligible: [], blocked, reason: `nothing can start yet. ${first}` };
   }
 
   const unblocks = (id: number) => links.filter((l) => l.pred === id && stateOf.get(l.succ) === states.notReady).length;
@@ -117,7 +113,6 @@ export function decidePick(input: PickInput): PickDecision {
   return {
     promote,
     eligible: eligible.map((i) => i.id),
-    unverified,
     blocked,
     reason: `promote #${promote} to ${states.ready}`,
   };
