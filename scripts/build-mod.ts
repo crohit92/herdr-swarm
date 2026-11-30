@@ -8,7 +8,7 @@
 // mods from dev-mods; a skills-folder plugin loads but its hooks module does not.
 
 import { existsSync } from "node:fs";
-import { copyFile, cp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 
@@ -55,18 +55,27 @@ async function main(): Promise<void> {
   if (validate.exitCode !== 0 || /Validation failed/.test(validate.output)) fail("validation failed; the mod was not installed");
 
   console.log("\n==> Running the mod's tests");
-  const tests = await run(["bun", "test", "src/tick.test.ts"], source);
+  const tests = await run(["bun", "test"], source);
   console.log(tests.output.trim().split("\n").slice(-4).join("\n"));
   if (tests.exitCode !== 0) fail("tests failed; the mod was not installed");
 
   console.log(`\n==> Installing to ${target}`);
   await rm(target, { recursive: true, force: true });
   await cp(source, target, { recursive: true });
+  // The mod runs these scripts itself, so they ship inside the mod folder.
+  const scriptsTarget = join(target, "scripts");
+  await rm(scriptsTarget, { recursive: true, force: true });
+  await mkdir(scriptsTarget, { recursive: true });
+  for (const name of await readdir(join(repoRoot, "scripts"))) {
+    const needed = (name.startsWith("dev-") || name === "pick-lib.ts") && name.endsWith(".ts") && !name.endsWith(".test.ts");
+    if (!needed) continue;
+    await cp(join(repoRoot, "scripts", name), join(scriptsTarget, name));
+  }
   console.log("installed");
 
   console.log("\n==> Registering the folder in ~/.claude/settings.json");
   await registerPluginDir(target);
-  console.log("registered. Start a new Claude session, then run /herdr-dev status.");
+  console.log("registered. Start a new Claude session, then run /dev-build status.");
 }
 
 await main();

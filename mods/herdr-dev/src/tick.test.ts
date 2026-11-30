@@ -1,16 +1,19 @@
-// Tests for the tick logic, using an in-memory Io. No Herdr, Azure or filesystem.
+// Tests for the build tick, using an in-memory Io. No Herdr, Azure or filesystem. Each script run
+// is answered by a handler the test sets; the handler can play the script's effect on the files.
 
 import { describe, expect, test } from "bun:test";
 import { tick, worktreesRoot, GRACE_MS, CLAIM_TIMEOUT_MS, buildPrompt } from "./tick";
-import type { ActiveProject, AgentStatus, Flag, Io, LoopState, RunResult, StartResult, WorkItem, WorkItems } from "./types";
+import type { ActiveProject, AgentStatus, Flag, Io, LoopState, ScriptResult, StartResult, WorkItem, WorkItems } from "./types";
 
 const PROJECT: ActiveProject = {
   repoRoot: "/code/herdr-swarm",
+  azureOrg: "https://dev.azure.com/o",
   azureProject: "Automation",
   intervalSeconds: 60,
   baseBranch: "main",
   maxAttempts: 3,
   states: { notReady: "To Do", ready: "To Do", inProgress: "Doing", completed: "Done" },
+  pickIntervalSeconds: 60,
   stateDir: "/state",
   startedAt: "2026-11-26T09:00:00Z",
 };
@@ -18,13 +21,18 @@ const PROJECT: ActiveProject = {
 const T0 = Date.parse("2026-11-26T10:00:00Z");
 const OLD = "2000-01-01T00:00:00.000Z";
 
+const ok = (stdout = '{"ok":true}'): ScriptResult => ({ exitCode: 0, stdout, stderr: "", timedOut: false });
+const fail = (stderr: string): ScriptResult => ({ exitCode: 1, stdout: "", stderr, timedOut: false });
+
+type Handler = (io: FakeIo) => ScriptResult | Promise<ScriptResult>;
+
 class FakeIo implements Io {
   readonly stateDir = "/state";
   clock = T0;
   files = new Map<string, unknown>();
   invalid = new Set<string>();
-  runs = new Map<string, RunResult>();
-  invoked: string[] = [];
+  ran: string[] = [];
+  handlers = new Map<string, Handler>();
   requests = new Map<string, unknown>();
   agents = new Map<string, AgentStatus>();
   panes: string[] = [];
@@ -33,7 +41,6 @@ class FakeIo implements Io {
   prompts: Array<{ agent: string; text: string }> = [];
   startResult: StartResult = { ok: true };
   promptError: string | undefined;
-  private seq = 0;
 
   now() {
     return this.clock;
@@ -57,17 +64,10 @@ class FakeIo implements Io {
   async writeRequest(action: string, value: unknown) {
     this.requests.set(action, value);
   }
-  async invokeAction(action: string) {
-    this.invoked.push(action);
-    const logId = `log-${++this.seq}`;
-    this.runs.set(logId, { status: "running", stdout: "", stderr: "" });
-    return logId;
-  }
-  async runStatus(logId: string) {
-    return this.runs.get(logId);
-  }
-  finishRun(logId: string, exitCode: number, stdout = "", stderr = "") {
-    this.runs.set(logId, { status: exitCode === 0 ? "succeeded" : "failed", exitCode, stdout, stderr });
+  async runScript(name: string): Promise<ScriptResult> {
+    this.ran.push(name);
+    const handler = this.handlers.get(name);
+    return handler ? handler(this) : ok();
   }
   async agentStatus(name: string) {
     return this.agents.get(name);
@@ -94,6 +94,10 @@ class FakeIo implements Io {
     this.trusted.push(worktree);
   }
 
+  // Test helpers.
+  on(name: string, handler: Handler) {
+    this.handlers.set(name, handler);
+  }
   setQueue(items: WorkItem[], fetchedAt = new Date(this.clock).toISOString(), inProgress: WorkItem[] = []) {
     this.files.set("work-items.json", { fetchedAt, project: "Automation", items, inProgress } satisfies WorkItems);
   }
@@ -135,154 +139,79 @@ const flagAt = (id: number, status: Flag["status"], updatedAt: number, extra: Pa
   ...extra,
 });
 
+// A claim script that does what the real one does on success: Azure to Doing, the flag to doing.
+const claimOk = (io: FakeIo) => {
+  const id = (io.requests.get("claim") as { workItemId: number }).workItemId;
+  io.setFlag(flagAt(id, "doing", io.clock, { worktree: `/code/herdr-swarm-worktrees/wi-${id}` }));
+  return ok();
+};
+
 describe("loop control", () => {
   test("a stopped loop does nothing and says so", async () => {
     const io = new FakeIo();
     io.files.set("loop.json", { running: false });
     const r = await tick(io, PROJECT);
     expect(r.stop).toBe(true);
-    expect(io.invoked).toEqual([]);
+    expect(io.ran).toEqual([]);
   });
 
-  test("the first tick refreshes the queue and waits for it", async () => {
+  test("a missing queue is fetched, then judged in the same tick", async () => {
     const io = new FakeIo();
     io.setLoop({});
+    io.on("dev-fetch-work-items", (f) => {
+      f.setQueue([todo(3)]);
+      return ok();
+    });
+    io.on("dev-claim-work-item", claimOk);
     const r = await tick(io, PROJECT);
-    expect(io.invoked).toEqual(["dev-fetch-work-items"]);
-    expect(r.outcome).toBe("refreshing the queue");
-    expect(io.loop().pending?.kind).toBe("fetch");
+    expect(io.ran).toEqual(["dev-fetch-work-items", "dev-claim-work-item"]);
+    expect(r.outcome).toBe("started the agent for #3");
   });
 
-  test("only items in the configured ready state are started", async () => {
+  test("a failed fetch is reported and nothing starts", async () => {
     const io = new FakeIo();
-    io.setQueue([todo(3, { state: "To Do" }), todo(4, { state: "Ready" })]);
+    io.setLoop({});
+    io.on("dev-fetch-work-items", () => fail("ERROR: az could not reach the board"));
+    const r = await tick(io, PROJECT);
+    expect(r.outcome).toBe("fetch failed");
+    expect(io.notices().find((n) => n.key === "fetch")?.text).toContain("az could not reach the board");
+    expect(io.ran).toEqual(["dev-fetch-work-items"]);
+  });
+
+  test("a queue fetched within 60 seconds is judged without a fetch", async () => {
+    const io = new FakeIo();
+    io.setQueue([todo(3)], new Date(T0 - 20_000).toISOString());
     io.setLoop({ lastJudgedFetchedAt: OLD });
-    await tick(io, { ...PROJECT, states: { ...PROJECT.states, ready: "Ready" } });
-    expect(io.requests.get("claim")).toEqual({ workItemId: 4 });
+    io.on("dev-claim-work-item", claimOk);
+    await tick(io, PROJECT);
+    expect(io.ran).toEqual(["dev-claim-work-item"]);
   });
 
-  test("the loop reads one To Do item and starts only that one, even when more are waiting", async () => {
+  test("a queue older than 60 seconds is refetched first", async () => {
     const io = new FakeIo();
-    io.setQueue([todo(3, { priority: 1 })]);
+    io.setQueue([todo(3)], new Date(T0 - 120_000).toISOString());
     io.setLoop({ lastJudgedFetchedAt: OLD });
+    io.on("dev-fetch-work-items", (f) => {
+      f.setQueue([todo(3)]);
+      return ok();
+    });
+    io.on("dev-claim-work-item", claimOk);
     await tick(io, PROJECT);
-    expect(io.invoked).toEqual(["dev-claim-work-item"]);
-    expect(io.requests.get("claim")).toEqual({ workItemId: 3 });
-  });
-
-  test("a queue older than 60 seconds is refetched; a recent one is judged without a fetch", async () => {
-    const stale = new FakeIo();
-    stale.setQueue([todo(3)], new Date(T0 - 120_000).toISOString());
-    stale.setLoop({ lastJudgedFetchedAt: OLD });
-    await tick(stale, PROJECT);
-    expect(stale.invoked).toEqual(["dev-fetch-work-items"]);
-
-    const recent = new FakeIo();
-    recent.setQueue([todo(3)], new Date(T0 - 20_000).toISOString());
-    recent.setLoop({ lastJudgedFetchedAt: OLD });
-    await tick(recent, PROJECT);
-    expect(recent.invoked).toEqual(["dev-claim-work-item"]);
-  });
-
-  test("a pending run or a starting agent asks for a check soon; an idle loop does not", async () => {
-    const io = new FakeIo();
-    io.setQueue([todo(3)]);
-    io.setLoop({ lastJudgedFetchedAt: OLD });
-    const claim = await tick(io, PROJECT);
-    expect(claim.followUp).toBe(true);
-
-    const idle = new FakeIo();
-    idle.setQueue([]);
-    idle.setLoop({ lastJudgedFetchedAt: OLD });
-    const none = await tick(idle, PROJECT);
-    expect(none.followUp).toBe(false);
-  });
-
-  test("a run still running after 15 minutes is given up, and the loop carries on", async () => {
-    const io = new FakeIo();
-    io.setQueue([todo(3)]);
-    io.setLoop({ lastJudgedFetchedAt: OLD, pending: { kind: "fetch", logId: "L-stuck", startedAt: T0 } });
-    io.runs.set("L-stuck", { status: "running", stdout: "", stderr: "" });
-    io.clock = T0 + 16 * 60_000;
-    await tick(io, PROJECT);
-    expect(io.notices().some((n) => n.key === "stalled-run:L-stuck" && n.kind === "error")).toBe(true);
-    expect(io.loop().pending?.logId).not.toBe("L-stuck");
-  });
-
-  test("a run that is still running within 15 minutes is waited for", async () => {
-    const io = new FakeIo();
-    io.setLoop({ lastJudgedFetchedAt: OLD, pending: { kind: "fetch", logId: "L-slow", startedAt: T0 } });
-    io.runs.set("L-slow", { status: "running", stdout: "", stderr: "" });
-    io.clock = T0 + 5 * 60_000;
-    const r = await tick(io, PROJECT);
-    expect(r.outcome).toBe("waiting for fetch");
-    expect(io.invoked).toEqual([]);
-  });
-
-  test("a fresh queue is judged on the first run, without fetching again", async () => {
-    const io = new FakeIo();
-    io.setQueue([todo(3)]);
-    io.setLoop({});
-    const r = await tick(io, PROJECT);
-    expect(io.invoked).toEqual(["dev-claim-work-item"]);
-    expect(r.outcome).toBe("claiming #3");
-  });
-
-  test("a loop that keeps refreshing never starts work if the queue is judged every other tick", async () => {
-    const io = new FakeIo();
-    io.setLoop({});
-    await tick(io, PROJECT); // fetch starts
-    io.setQueue([todo(3)], new Date(T0 + 1000).toISOString());
-    io.finishRun(io.loop().pending!.logId, 0, JSON.stringify({ ok: true, stateDir: "/state" }));
-    await tick(io, PROJECT); // fetch finishes
-    await tick(io, PROJECT); // judge: claims the top item
-    expect(io.invoked.at(-1)).toBe("dev-claim-work-item");
-    expect(io.invoked.filter((a) => a === "dev-fetch-work-items")).toHaveLength(1);
-  });
-
-  test("while a run is still running, the tick only waits", async () => {
-    const io = new FakeIo();
-    io.setLoop({});
-    await tick(io, PROJECT);
-    const r = await tick(io, PROJECT);
-    expect(r.outcome).toBe("waiting for fetch");
-    expect(io.invoked).toEqual(["dev-fetch-work-items"]);
-  });
-
-  test("a fetch that reports a different state directory stops the loop", async () => {
-    const io = new FakeIo();
-    io.setLoop({});
-    await tick(io, PROJECT);
-    const logId = io.loop().pending!.logId;
-    io.setQueue([]);
-    io.finishRun(logId, 0, JSON.stringify({ ok: true, stateDir: "/elsewhere" }));
-    const r = await tick(io, PROJECT);
-    expect(r.stop).toBe(true);
-    expect(io.notices().some((n) => n.key === "state-dir" && n.kind === "conflict")).toBe(true);
-  });
-
-  test("a run missing from the plugin log is given up after the timeout", async () => {
-    const io = new FakeIo();
-    io.setLoop({ pending: { kind: "claim", logId: "missing", workItemId: 1, startedAt: T0 } });
-    io.clock = T0 + 3 * 60_000;
-    await tick(io, PROJECT);
-    expect(io.notices().some((n) => n.key === "lost-run:missing")).toBe(true);
-    expect(io.loop().pending?.logId).not.toBe("missing");
+    expect(io.ran[0]).toBe("dev-fetch-work-items");
   });
 });
 
 describe("picking and claiming", () => {
-  test("claims the top To Do item by priority, then by id", async () => {
+  test("claims the top ready item by priority, then by id", async () => {
     const io = new FakeIo();
     io.setQueue([todo(3, { priority: 2 }), todo(4, { priority: 1 }), todo(2)]);
     io.setLoop({ lastJudgedFetchedAt: OLD });
+    io.on("dev-claim-work-item", claimOk);
     await tick(io, PROJECT);
-    expect(io.flag(4)?.status).toBe("claiming");
     expect(io.requests.get("claim")).toEqual({ workItemId: 4 });
-    expect(io.invoked.at(-1)).toBe("dev-claim-work-item");
   });
 
-  test("only one item starts at a time", async () => {
+  test("only one item is in progress at a time", async () => {
     const io = new FakeIo();
     io.setQueue([todo(1), todo(2)]);
     io.setLoop({ lastJudgedFetchedAt: OLD });
@@ -290,7 +219,7 @@ describe("picking and claiming", () => {
     io.files.set("agents/wi-9.json", { workItemId: 9, agentName: "wi-9", paneId: "p", worktree: "/x", startedAt: T0, sawWorking: true, promptSent: true });
     io.agents.set("wi-9", "working");
     const r = await tick(io, PROJECT);
-    expect(io.invoked).toEqual([]);
+    expect(io.ran).toEqual([]);
     expect(r.outcome).toBe("waiting: #9 doing");
   });
 
@@ -300,7 +229,7 @@ describe("picking and claiming", () => {
     io.setLoop({ lastJudgedFetchedAt: OLD });
     io.setFlag(flagAt(1, "done", T0));
     const r = await tick(io, PROJECT);
-    expect(io.invoked).toEqual([]);
+    expect(io.ran).toEqual([]);
     expect(r.outcome).toBe("blocked: #1 already has a flag");
   });
 
@@ -310,22 +239,22 @@ describe("picking and claiming", () => {
     io.setLoop({ lastJudgedFetchedAt: OLD });
     for (let i = 0; i < 3; i++) io.files.set(`archive/wi-7-${i}.json`, { reason: "x" });
     const r = await tick(io, PROJECT);
-    expect(io.invoked).toEqual([]);
+    expect(io.ran).toEqual([]);
     expect(io.notices().some((n) => n.key === "cap:7" && n.kind === "conflict")).toBe(true);
     expect(r.outcome).toBe("blocked: #7 reached the attempt limit");
   });
 
-  test("with no To Do items the tick says so and does nothing", async () => {
+  test("with no ready items the tick says so and does nothing", async () => {
     const io = new FakeIo();
     io.setQueue([todo(1, { state: "Done" })]);
     io.setFlag(flagAt(1, "done", T0));
     io.setLoop({ lastJudgedFetchedAt: OLD });
     const r = await tick(io, PROJECT);
-    expect(io.invoked).toEqual([]);
+    expect(io.ran).toEqual([]);
     expect(r.outcome).toBe("skipped: no To Do items");
   });
 
-  test("a flagged item whose Azure state disagrees is reported, and blocks any new start", async () => {
+  test("a mismatch on a flagged item is reported and blocks a new start", async () => {
     const io = new FakeIo();
     io.setQueue([todo(2)], undefined, [todo(1, { state: "To Do" })]);
     io.setFlag(flagAt(1, "doing", T0));
@@ -333,7 +262,7 @@ describe("picking and claiming", () => {
     await tick(io, PROJECT);
     expect(io.notices().some((n) => n.key === "mismatch:1" && n.kind === "mismatch")).toBe(true);
     expect(io.flag(2)).toBeUndefined();
-    expect(io.invoked).toEqual([]);
+    expect(io.ran).toEqual([]);
   });
 
   test("an unreadable flag blocks the queue and is reported", async () => {
@@ -342,32 +271,43 @@ describe("picking and claiming", () => {
     io.setLoop({ lastJudgedFetchedAt: OLD });
     io.invalid.add("flags/wi-5.json");
     const r = await tick(io, PROJECT);
-    expect(io.invoked).toEqual([]);
+    expect(io.ran).toEqual([]);
     expect(r.outcome).toBe("blocked: unreadable flag for #5");
+  });
+
+  test("the claim reads the item from the ready state only", async () => {
+    const io = new FakeIo();
+    io.setQueue([todo(3, { state: "Committed" })]);
+    io.setLoop({ lastJudgedFetchedAt: OLD });
+    io.on("dev-claim-work-item", claimOk);
+    const r = await tick(io, { ...PROJECT, states: { ...PROJECT.states, ready: "Committed" } });
+    expect(io.requests.get("claim")).toEqual({ workItemId: 3 });
+    expect(r.outcome).toBe("started the agent for #3");
   });
 });
 
 describe("claim, agent start and completion", () => {
-  test("a finished claim starts the agent, trusts the worktree and sends the prompt once idle", async () => {
+  test("a successful claim starts the agent in the same tick, trusting the worktree and recording it", async () => {
     const io = new FakeIo();
     io.setQueue([todo(5, { title: "Fix login", description: "Redirect after login." })]);
     io.setLoop({ lastJudgedFetchedAt: OLD });
-    await tick(io, PROJECT); // judge: claim invoked
-    const claimLog = io.loop().pending!.logId;
-    expect(io.invoked.at(-1)).toBe("dev-claim-work-item");
-
-    // The claim action's effect: flag moves to doing, Azure to Doing.
-    io.setFlag(flagAt(5, "doing", T0, { worktree: "/code/herdr-swarm-worktrees/wi-5" }));
-    io.setQueue([todo(5, { title: "Fix login", description: "Redirect after login.", state: "Doing" })], new Date(T0 + 1000).toISOString());
-    io.finishRun(claimLog, 0, '{"ok":true}');
-
-    // A finished claim continues into the next step in the same tick: the agent starts.
+    io.on("dev-claim-work-item", claimOk);
     const r = await tick(io, PROJECT);
-    expect(io.notices().some((n) => n.key === "claim:5")).toBe(false);
     expect(r.outcome).toBe("started the agent for #5");
     expect(io.trusted).toEqual(["/code/herdr-swarm-worktrees/wi-5"]);
     expect(io.panes.length).toBe(1);
     expect((io.files.get("agents/wi-5.json") as { agentName: string }).agentName).toBe("wi-5");
+  });
+
+  test("a failed claim is reported with the script's output, and no agent starts", async () => {
+    const io = new FakeIo();
+    io.setQueue([todo(5)]);
+    io.setLoop({ lastJudgedFetchedAt: OLD });
+    io.on("dev-claim-work-item", () => fail("ERROR: work item 5 is Doing in Azure, not To Do"));
+    const r = await tick(io, PROJECT);
+    expect(r.outcome).toBe("claim of #5 failed");
+    expect(io.notices().find((n) => n.key === "claim:5")?.text).toContain("not To Do");
+    expect(io.panes).toEqual([]);
   });
 
   test("an agent that is not ready yet is still recorded, and its prompt waits until it is idle", async () => {
@@ -376,6 +316,7 @@ describe("claim, agent start and completion", () => {
     io.setFlag(flagAt(5, "doing", T0));
     io.setLoop({ lastJudgedFetchedAt: OLD });
     io.startResult = { ok: false, notReady: true, message: "blocked during startup" };
+    io.on("dev-claim-work-item", claimOk);
     await tick(io, PROJECT);
     expect(io.files.get("agents/wi-5.json")).toBeDefined();
     expect(io.prompts.length).toBe(0);
@@ -403,63 +344,37 @@ describe("claim, agent start and completion", () => {
     io.agents.set("wi-5", "working");
     io.setLoop({ lastJudgedFetchedAt: OLD });
     const r = await tick(io, PROJECT);
-    expect(io.invoked).toEqual([]);
+    expect(io.ran).toEqual([]);
     expect(r.outcome).toBe("waiting: #5 doing");
   });
 
-  test("a successful result moves the flag to finishing and runs the finish action", async () => {
+  test("a successful result runs the finish script, which opens the PR and sets Done", async () => {
+    const io = new FakeIo();
+    io.setQueue([todo(5, { state: "Doing" })]);
+    io.setFlag(flagAt(5, "doing", T0));
+    io.files.set("agents/wi-5.json", { workItemId: 5, agentName: "wi-5", paneId: "w2:p3", worktree: "/x", startedAt: T0, sawWorking: true, promptSent: true });
+    io.files.set("results/wi-5.json", { status: "success", summary: "ok", commit: "abc" });
+    io.agents.set("wi-5", "idle");
+    io.setLoop({ lastJudgedFetchedAt: OLD });
+    io.on("dev-finish-work-item", (f) => {
+      f.setFlag({ ...f.flag(5)!, status: "done", prUrl: "https://pr/5" });
+      return ok('{"ok":true,"workItemId":5,"prUrl":"https://pr/5"}');
+    });
+    const r = await tick(io, PROJECT);
+    expect(r.outcome).toBe("#5 done");
+    expect(io.closedPanes).toEqual(["w2:p3"]);
+    expect(io.notices().find((n) => n.key === "done:5")?.text).toContain("https://pr/5");
+  });
+
+  test("a failed finish keeps the flag finishing and reports the output", async () => {
     const io = new FakeIo();
     io.setQueue([todo(5, { state: "Doing" })]);
     io.setFlag(flagAt(5, "doing", T0));
     io.files.set("agents/wi-5.json", { workItemId: 5, agentName: "wi-5", paneId: "p1", worktree: "/x", startedAt: T0, sawWorking: true, promptSent: true });
-    io.files.set("results/wi-5.json", { status: "success", summary: "ok", commit: "abc" });
+    io.files.set("results/wi-5.json", { status: "success" });
     io.agents.set("wi-5", "idle");
     io.setLoop({ lastJudgedFetchedAt: OLD });
-    await tick(io, PROJECT);
-    expect(io.flag(5)?.status).toBe("finishing");
-    expect(io.invoked.at(-1)).toBe("dev-finish-work-item");
-  });
-
-  test("a finish that succeeds closes the pane and marks the item Done", async () => {
-    const io = new FakeIo();
-    io.setQueue([todo(5, { state: "Done" })]);
-    io.setFlag(flagAt(5, "finishing", T0));
-    io.files.set("agents/wi-5.json", { workItemId: 5, agentName: "wi-5", paneId: "w2:p3", worktree: "/x", startedAt: T0, sawWorking: true, promptSent: true });
-    io.setLoop({ lastJudgedFetchedAt: OLD, pending: { kind: "finish", logId: "L1", workItemId: 5, startedAt: T0 } });
-    io.runs.set("L1", { status: "succeeded", exitCode: 0, stdout: '{"ok":true,"workItemId":5,"prUrl":"https://pr/1"}\n', stderr: "" });
-    await tick(io, PROJECT);
-    expect(io.closedPanes).toEqual(["w2:p3"]);
-    expect(io.notices().find((n) => n.key === "done:5")?.text).toContain("https://pr/1");
-  });
-
-  test("a failed action notice carries its full stderr and stdout, not just the last line", async () => {
-    const io = new FakeIo();
-    io.setQueue([todo(3)]);
-    io.setFlag(flagAt(3, "claiming", T0));
-    io.setLoop({ lastJudgedFetchedAt: OLD, pending: { kind: "claim", logId: "L9", workItemId: 3, startedAt: T0 } });
-    io.runs.set("L9", { status: "failed", exitCode: 1, stdout: '{"ok":false}', stderr: "ERROR: az could not read work item 3\nHINT: run az login" });
-    await tick(io, PROJECT);
-    const text = io.notices().find((n) => n.key === "claim:3")?.text ?? "";
-    expect(text).toContain("az could not read work item 3");
-    expect(text).toContain("HINT: run az login");
-    expect(text).toContain('{"ok":false}');
-  });
-
-  test("a failed action with no output says so", async () => {
-    const io = new FakeIo();
-    io.setQueue([todo(3)]);
-    io.setLoop({ lastJudgedFetchedAt: OLD, pending: { kind: "reset", logId: "L8", workItemId: 3, startedAt: T0 } });
-    io.runs.set("L8", { status: "failed", exitCode: 1, stdout: "", stderr: "" });
-    await tick(io, PROJECT);
-    expect(io.notices().find((n) => n.key === "reset:3")?.text).toContain("the action printed nothing");
-  });
-
-  test("a failed finish keeps the flag finishing and reports the error", async () => {
-    const io = new FakeIo();
-    io.setQueue([todo(5, { state: "Doing" })]);
-    io.setFlag(flagAt(5, "finishing", T0));
-    io.setLoop({ lastJudgedFetchedAt: OLD, pending: { kind: "finish", logId: "L1", workItemId: 5, startedAt: T0 } });
-    io.runs.set("L1", { status: "failed", exitCode: 1, stdout: "", stderr: "ERROR: git push failed" });
+    io.on("dev-finish-work-item", () => fail("ERROR: git push failed"));
     await tick(io, PROJECT);
     expect(io.flag(5)?.status).toBe("finishing");
     expect(io.notices().find((n) => n.key === "finish:5")?.text).toContain("git push failed");
@@ -467,13 +382,13 @@ describe("claim, agent start and completion", () => {
 });
 
 describe("hanging work", () => {
-  test("a claim that never finishes is reset after 5 minutes", async () => {
+  test("a claim left unfinished for more than 5 minutes is reset", async () => {
     const io = new FakeIo();
     io.setQueue([todo(5)]);
     io.setFlag(flagAt(5, "claiming", T0 - CLAIM_TIMEOUT_MS - 1000));
     io.setLoop({ lastJudgedFetchedAt: OLD });
     await tick(io, PROJECT);
-    expect(io.invoked.at(-1)).toBe("dev-reset-work-item");
+    expect(io.ran.at(-1)).toBe("dev-reset-work-item");
     expect((io.requests.get("reset") as { reason: string }).reason).toContain("5 minutes");
   });
 
@@ -484,7 +399,7 @@ describe("hanging work", () => {
     io.files.set("agents/wi-5.json", { workItemId: 5, agentName: "wi-5", paneId: "w2:p4", worktree: "/x", startedAt: T0 - 10 * 60_000, sawWorking: true, promptSent: true });
     io.setLoop({ lastJudgedFetchedAt: OLD });
     await tick(io, PROJECT);
-    expect(io.invoked.at(-1)).toBe("dev-reset-work-item");
+    expect(io.ran.at(-1)).toBe("dev-reset-work-item");
     expect(io.closedPanes).toEqual(["w2:p4"]);
   });
 
@@ -509,7 +424,7 @@ describe("hanging work", () => {
     io.clock = T0 + GRACE_MS - 1000;
     io.setQueue([todo(5, { state: "Doing" })], new Date(io.clock).toISOString());
     const early = await tick(io, PROJECT);
-    expect(io.invoked).toEqual([]);
+    expect(io.ran).toEqual([]);
     expect(early.outcome).toBe("waiting: #5 doing");
 
     io.setLoop({ lastJudgedFetchedAt: OLD });
@@ -527,7 +442,7 @@ describe("hanging work", () => {
     io.agents.set("wi-5", "blocked");
     io.setLoop({ lastJudgedFetchedAt: OLD });
     await tick(io, PROJECT);
-    expect(io.invoked).toEqual([]);
+    expect(io.ran).toEqual([]);
     expect(io.notices().some((n) => n.key === "blocked:5" && n.kind === "conflict")).toBe(true);
   });
 
@@ -540,7 +455,7 @@ describe("hanging work", () => {
     io.agents.set("wi-5", "done");
     io.setLoop({ lastJudgedFetchedAt: OLD });
     await tick(io, PROJECT);
-    expect(io.invoked).toEqual([]);
+    expect(io.ran).toEqual([]);
     expect(io.notices().find((n) => n.key === "failed:5")?.text).toContain("tests fail");
   });
 
@@ -553,10 +468,21 @@ describe("hanging work", () => {
     expect(io.trusted).toEqual([]);
     expect((io.requests.get("reset") as { reason: string }).reason).toContain("not trusted");
   });
+
+  test("a reset that the script refuses is reported", async () => {
+    const io = new FakeIo();
+    io.setQueue([todo(5, { state: "Doing" })]);
+    io.setFlag(flagAt(5, "claiming", T0 - CLAIM_TIMEOUT_MS - 1000));
+    io.setLoop({ lastJudgedFetchedAt: OLD });
+    io.on("dev-reset-work-item", () => fail("ERROR: refusing to reset a flag in finishing state"));
+    const r = await tick(io, PROJECT);
+    expect(r.outcome).toBe("reset of #5 failed");
+    expect(io.notices().find((n) => n.key === "reset:5")?.text).toContain("refusing");
+  });
 });
 
 describe("mismatches", () => {
-  test("a done flag is not re-checked against Azure, so no mismatch is raised for it", async () => {
+  test("a done flag is not re-checked against Azure", async () => {
     const io = new FakeIo();
     io.setQueue([todo(5, { state: "To Do" })]);
     io.setFlag(flagAt(5, "done", T0));
@@ -572,6 +498,15 @@ describe("mismatches", () => {
     io.setLoop({ lastJudgedFetchedAt: OLD });
     await tick(io, PROJECT);
     expect(io.notices().find((x) => x.key === "mismatch:5")?.text).toContain("was not read from Azure");
+  });
+
+  test("a flag whose Azure state disagrees is reported", async () => {
+    const io = new FakeIo();
+    io.setQueue([], undefined, [todo(5, { state: "To Do" })]);
+    io.setFlag(flagAt(5, "doing", T0));
+    io.setLoop({ lastJudgedFetchedAt: OLD });
+    await tick(io, PROJECT);
+    expect(io.notices().find((x) => x.key === "mismatch:5")?.text).toContain('Azure says "To Do"');
   });
 
   test("an unflagged item past To Do is not read, so it is not reported", async () => {
@@ -596,7 +531,22 @@ describe("mismatches", () => {
   });
 });
 
-describe("helpers", () => {
+describe("follow-up and helpers", () => {
+  test("a starting agent asks for a check soon; an idle loop does not", async () => {
+    const io = new FakeIo();
+    io.setQueue([todo(3)]);
+    io.setLoop({ lastJudgedFetchedAt: OLD });
+    io.on("dev-claim-work-item", claimOk);
+    const started = await tick(io, PROJECT);
+    expect(started.followUp).toBe(true);
+
+    const idle = new FakeIo();
+    idle.setQueue([]);
+    idle.setLoop({ lastJudgedFetchedAt: OLD });
+    const none = await tick(idle, PROJECT);
+    expect(none.followUp).toBe(false);
+  });
+
   test("worktrees live beside the repository", () => {
     expect(worktreesRoot("/code/herdr-swarm")).toBe("/code/herdr-swarm-worktrees");
     expect(worktreesRoot("/herdr")).toBe("/herdr-worktrees");
@@ -609,7 +559,6 @@ describe("helpers", () => {
     expect(text).toContain("#9");
     expect(text).toContain("CSV export.");
     expect(text).toContain("Do not push");
-    expect(text).toContain("docs/");
     expect(text).toContain("/state/results/wi-9.json");
     expect(text).toContain("previous attempt");
   });

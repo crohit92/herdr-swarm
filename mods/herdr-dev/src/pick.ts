@@ -1,28 +1,24 @@
-// /pick-work: on its own interval, asks the pick action whether one not-ready item may
-// move to ready, and reports the answer. Independent of /herdr-dev: its own timer, its
-// own state file (pick.json), its own notices (pick-notices.json).
+// /dev-pick: on its own interval, runs the pick script and reports its decision. Independent of
+// /dev-build: its own timer, its own state file (pick.json), its own notices (pick-notices.json),
+// all in the project's folder.
 //
-// One action run at a time. The action writes pick-result.json; this file reads it once
-// the plugin log shows the run has finished.
+// The script writes pick-result.json. The pick check runs the script and reads its result in
+// the same tick, so there is no waiting between the two.
 
 import { READY_BUFFER } from "./limits";
-import type { Io, Notice, Prims, RunResult } from "./types";
-import { makeIo } from "./io";
-import { runOutput } from "./tick";
-import { errorMessage, loadProject, recordProject } from "./loop";
+import { errorMessage, loadProject, projectIo, recordProject } from "./loop";
+import type { Io, Notice, Prims } from "./types";
 
-export const PICK_ACTION = "dev-pick-work";
-export const PICK_STALL_MS = 10 * 60_000; // a check still running after this long is given up
+export const PICK_SCRIPT = "dev-pick-work";
 export const PICK_RESULT_FILE = "pick-result.json";
 
 export type PickState = {
   running: boolean;
-  pending?: { logId: string; startedAt: number };
   lastTickAt?: string;
   lastOutcome?: string;
 };
 
-// What the action writes to pick-result.json.
+// What the pick script writes to pick-result.json.
 export type PickResult = {
   at: string;
   dry: boolean;
@@ -32,7 +28,7 @@ export type PickResult = {
   blocked: Array<{ id: number; reasons: string[] }>;
 };
 
-export type PickIo = Pick<Io, "readJson" | "writeJson" | "invokeAction" | "runStatus" | "now" | "stateDir">;
+export type PickIo = Pick<Io, "readJson" | "writeJson" | "runScript" | "now" | "stateDir">;
 
 export type PickTickResult = {
   outcome: string;
@@ -51,7 +47,7 @@ export function textKey(text: string): string {
   return (h >>> 0).toString(16);
 }
 
-// Turns a finished check into the notice to show. Pure: takes the result and the run.
+// The notice for one decision. Pure.
 export function noticeFor(result: PickResult): Notice {
   if (result.promoted !== null) {
     return { key: `promoted:${result.promoted}`, kind: "info", text: `#${result.promoted} moved to the ready state. ${result.reason}` };
@@ -59,57 +55,43 @@ export function noticeFor(result: PickResult): Notice {
   return { key: `none:${textKey(result.reason)}`, kind: "info", text: result.reason };
 }
 
+function newOnly(previous: Notice[], current: Notice[]): Notice[] {
+  const seen = new Set(previous.map((n) => n.key));
+  return current.filter((n) => !seen.has(n.key));
+}
+
+// One pick check: run the script, read its result, and report it.
 export async function pickTick(io: PickIo): Promise<PickTickResult> {
   const state = (await io.readJson<PickState>("pick.json")) ?? { running: false };
   const previous = (await io.readJson<Notice[]>("pick-notices.json")) ?? [];
   if (!state.running) return { outcome: "stopped", stop: true, notices: previous, newNotices: [] };
 
-  const now = io.now();
-  state.lastTickAt = new Date(now).toISOString();
-  let notices = previous;
+  const started = io.now();
+  state.lastTickAt = new Date(started).toISOString();
+  const ran = await io.runScript(PICK_SCRIPT);
+  let notices: Notice[];
   let outcome: string;
-
-  if (state.pending) {
-    const pending = state.pending;
-    const run: RunResult | undefined = await io.runStatus(pending.logId);
-    const age = now - pending.startedAt;
-    if (run?.status === "running" && age > PICK_STALL_MS) {
-      notices = [{ key: `stalled:${pending.logId}`, kind: "error", text: `the pick check ${pending.logId} has been running for over 10 minutes and was given up` }];
-      state.pending = undefined;
-      outcome = "pick check stalled";
-    } else if (!run || run.status === "running") {
-      await io.writeJson("pick.json", state);
-      return { outcome: "checking for work", stop: false, notices, newNotices: newOnly(previous, notices) };
-    } else {
-      state.pending = undefined;
-      if (run.exitCode !== 0) {
-        notices = [{ key: `pick-error:${pending.logId}`, kind: "error", text: `the pick check failed: ${runOutput(run)}` }];
-        outcome = "pick check failed";
-      } else {
-        const result = await io.readJson<PickResult>(PICK_RESULT_FILE);
-        if (!result || Date.parse(result.at) < pending.startedAt) {
-          notices = [{ key: `pick-missing:${pending.logId}`, kind: "error", text: "the pick check finished but wrote no new result" }];
-          outcome = "pick check wrote no result";
-        } else {
-          notices = [noticeFor(result)];
-          outcome = result.promoted !== null ? `promoted #${result.promoted}` : result.reason;
-        }
-      }
-    }
+  if (ran.exitCode === null || ran.timedOut) {
+    notices = [{ key: "pick-timeout", kind: "error", text: "the pick check was stopped after 30 minutes" }];
+    outcome = "pick check timed out";
+  } else if (ran.exitCode !== 0) {
+    notices = [{ key: "pick-error", kind: "error", text: `the pick check failed: ${(ran.stderr || ran.stdout).trim().slice(0, 800)}` }];
+    outcome = "pick check failed";
   } else {
-    state.pending = { logId: await io.invokeAction(PICK_ACTION), startedAt: now };
-    outcome = "checking for work";
+    const result = await io.readJson<PickResult>(PICK_RESULT_FILE);
+    if (!result || Date.parse(result.at) < started) {
+      notices = [{ key: "pick-missing", kind: "error", text: "the pick check finished but wrote no new result" }];
+      outcome = "pick check wrote no result";
+    } else {
+      notices = [noticeFor(result)];
+      outcome = result.promoted !== null ? `promoted #${result.promoted}` : result.reason;
+    }
   }
 
   state.lastOutcome = outcome;
   await io.writeJson("pick.json", state);
   await io.writeJson("pick-notices.json", notices.slice(-10));
   return { outcome, stop: false, notices, newNotices: newOnly(previous, notices) };
-}
-
-function newOnly(previous: Notice[], current: Notice[]): Notice[] {
-  const seen = new Set(previous.map((n) => n.key));
-  return current.filter((n) => !seen.has(n.key));
 }
 
 // Module state for the pick timer. A reload loses it, and session.start re-arms it from pick.json.
@@ -137,7 +119,7 @@ export async function runPickOnce(prims: Prims, publish: (r: PickTickResult) => 
       stopPickTimer();
       return;
     }
-    const result = await pickTick(makeIo(prims, project.stateDir));
+    const result = await pickTick(projectIo(prims, project));
     await publish(result);
     if (result.stop) stopPickTimer();
   } catch (err) {
@@ -149,39 +131,39 @@ export async function runPickOnce(prims: Prims, publish: (r: PickTickResult) => 
   }
 }
 
-// /pick-work start. Refuses when a pick loop was checking recently, which is the case when
-// another session is already running it. Its own state says so, so this works across sessions.
+// /dev-pick start. Refuses when a pick loop for this project checked recently, which means
+// another session is running it.
 export async function startPick(prims: Prims, publish: (r: PickTickResult) => Promise<void>): Promise<string> {
   const { project } = await recordProject(prims);
-  const io = makeIo(prims, project.stateDir);
+  const io = projectIo(prims, project);
   const state = (await io.readJson<PickState>("pick.json")) ?? { running: false };
   if (state.running && state.lastTickAt) {
     const since = (Date.now() - Date.parse(state.lastTickAt)) / 1000;
     if (since < 3 * project.pickIntervalSeconds) {
-      throw new Error(`pick-work is already running (last check ${Math.round(since)} s ago). Stop it in that session first, or wait ${3 * project.pickIntervalSeconds} s.`);
+      throw new Error(`dev-pick is already running for this project (last check ${Math.round(since)} s ago). Stop it in that session first, or wait ${3 * project.pickIntervalSeconds} s.`);
     }
   }
-  await io.writeJson("pick.json", { ...state, running: true, pending: undefined });
+  await io.writeJson("pick.json", { ...state, running: true });
   armPickTimer(prims, project.pickIntervalSeconds, publish);
   void runPickOnce(prims, publish);
-  return `pick-work started: every ${project.pickIntervalSeconds}s for ${project.azureProject}. It moves at most ${READY_BUFFER} item(s) to ${project.states.ready} at a time.`;
+  return `dev-pick started: every ${project.pickIntervalSeconds}s for ${project.azureProject}. It moves at most ${READY_BUFFER} item to ${project.states.ready} at a time.`;
 }
 
 export async function stopPick(prims: Prims): Promise<string> {
   stopPickTimer();
   const project = await loadProject(prims);
   if (project) {
-    const io = makeIo(prims, project.stateDir);
+    const io = projectIo(prims, project);
     const state = (await io.readJson<PickState>("pick.json")) ?? { running: false };
     await io.writeJson("pick.json", { ...state, running: false });
   }
-  return "pick-work stopped. Items already moved to the ready state are unchanged.";
+  return "dev-pick stopped. Items already moved to the ready state are unchanged.";
 }
 
 export async function pickStatusText(prims: Prims): Promise<string> {
   const project = await loadProject(prims);
-  if (!project) return "pick-work has not been started in this project. Run /pick-work start.";
-  const io = makeIo(prims, project.stateDir);
+  if (!project) return "dev-pick has not been started in this repo. Run /dev-pick start.";
+  const io = projectIo(prims, project);
   const state = (await io.readJson<PickState>("pick.json")) ?? { running: false };
   const lines = [
     `running: ${state.running ? "yes" : "no"}, every ${project.pickIntervalSeconds}s, buffer ${READY_BUFFER}`,

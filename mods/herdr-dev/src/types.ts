@@ -54,19 +54,8 @@ export type ActiveProject = {
   startedAt: string;
 };
 
-export type ActionKind = "fetch" | "claim" | "finish" | "reset";
-
-// An action run the mod started and is waiting for in the plugin log.
-export type Pending = {
-  kind: ActionKind;
-  logId: string;
-  workItemId?: number;
-  startedAt: number;
-};
-
 export type LoopState = {
   running: boolean;
-  pending?: Pending;
   lastJudgedFetchedAt?: string;
   lastTickAt?: string;
   lastOutcome?: string;
@@ -102,12 +91,12 @@ export type Notice = {
   text: string;
 };
 
-// The state of one action run in the plugin log.
-export type RunResult = {
-  status: string;
-  exitCode?: number;
+// The outcome of one script run. exitCode is null when the run was stopped by the watchdog.
+export type ScriptResult = {
+  exitCode: number | null;
   stdout: string;
   stderr: string;
+  timedOut: boolean;
 };
 
 export type StartResult = { ok: true } | { ok: false; notReady: boolean; message: string };
@@ -134,9 +123,8 @@ export interface Io {
   listFlagIds(): Promise<number[]>;
   countArchives(workItemId: number): Promise<number>;
   writeRequest(action: string, value: unknown): Promise<void>;
-  // Starts a plugin action and returns the plugin log id of that run.
-  invokeAction(action: string): Promise<string>;
-  runStatus(logId: string): Promise<RunResult | undefined>;
+  // Runs one of the scripts that ship with the mod, in the project's folder, and waits for it.
+  runScript(name: string): Promise<ScriptResult>;
   agentStatus(agentName: string): Promise<AgentStatus | undefined>;
   sendPrompt(agentName: string, text: string): Promise<string | undefined>;
   startPane(worktree: string): Promise<string>;
@@ -162,6 +150,10 @@ export type Prims = {
     panePane(): Promise<string | undefined>;
   };
   run(argv: string[], timeoutMs: number): Promise<{ exitCode: number; stdout: string; stderr: string }>;
+  // Runs a command to the end, however long it takes. The watchdog stops it after timeoutMs.
+  spawn(argv: string[], opts: { cwd: string; env: Record<string, string>; timeoutMs: number }): Promise<ScriptResult>;
+  // The folder the mod is installed in, which holds scripts/.
+  pluginRoot(): string;
   every(ms: number, fn: () => void): () => void;
   after(ms: number, fn: () => void): () => void;
 };

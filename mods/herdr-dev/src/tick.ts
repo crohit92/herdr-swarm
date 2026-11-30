@@ -1,10 +1,8 @@
-// One iteration of the herdr-dev loop. See docs/herdr-dev-design.html, sections 8 and 9.
+// One iteration of the build loop. See docs/herdr-dev-design.html, sections 8 and 9.
 //
-// A tick does at most one thing:
-//   - waits for the action run it started last time, or
-//   - refreshes the queue (fetch), or
-//   - judges the queue and flags, and starts one next step.
-// It never blocks. Anything slow is an action run that a later tick checks.
+// A tick refreshes the queue when it is stale, judges the queue and flags, and runs at most
+// one step. Each step runs one of the scripts that ship with the mod and waits for it to
+// finish, so a step's result is known in the same tick.
 
 import { MAX_ITEMS } from "./limits";
 import type {
@@ -16,7 +14,6 @@ import type {
   Io,
   LoopState,
   Notice,
-  Pending,
   TickResult,
   States,
   WorkItem,
@@ -26,8 +23,6 @@ import type {
 export const GRACE_MS = 2 * 60_000; // a new agent may take this long to start working
 export const CLAIM_TIMEOUT_MS = 5 * 60_000; // a claim that has not finished is hanging
 export const FINISH_RETRY_MS = 10 * 60_000; // a finish that has not finished is retried
-export const RUN_LOOKUP_TIMEOUT_MS = 2 * 60_000; // a run missing from the plugin log is given up
-export const RUN_STALL_TIMEOUT_MS = 15 * 60_000; // a run still "running" after this long is given up
 export const QUEUE_MAX_AGE_MS = 60_000; // the queue is refetched only when older than this
 
 export const ACTIONS = {
@@ -108,44 +103,18 @@ export async function tick(io: Io, project: ActiveProject): Promise<TickResult> 
 
   const ctx: Ctx = { io, project, loop, notices: previous, previous, now, followUp: false };
 
-  if (loop.pending) {
-    const pending = loop.pending;
-    const run = await io.runStatus(pending.logId);
-    const age = now - pending.startedAt;
-    if (!run && age > RUN_LOOKUP_TIMEOUT_MS) {
-      ctx.notices = withNotice(ctx.notices, {
-        key: `lost-run:${pending.logId}`,
-        kind: "error",
-        text: `${pending.kind} run ${pending.logId} was not found in the plugin log; it was given up`,
-      });
-      loop.pending = undefined;
-    } else if (run?.status === "running" && age > RUN_STALL_TIMEOUT_MS) {
-      ctx.notices = withNotice(ctx.notices, {
-        key: `stalled-run:${pending.logId}`,
-        kind: "error",
-        text: `${pending.kind} run ${pending.logId} has been running for over ${Math.round(RUN_STALL_TIMEOUT_MS / 60_000)} minutes and was given up. Check the process and the plugin log.`,
-      });
-      loop.pending = undefined;
-    } else if (!run || run.status === "running") {
-      return save(ctx, `waiting for ${pending.kind}`);
-    } else {
-      loop.pending = undefined;
-      const runOutcome = await afterRun(ctx, pending, run);
-      // A run that just finished does not wait for the next tick: continue into the next step.
-      if (!loop.running) return save(ctx, runOutcome);
-    }
-  }
-
-  // Refetch only when the queue is missing or older than QUEUE_MAX_AGE_MS.
-  const items = await io.readJson<WorkItems>("work-items.json");
+  // Refresh the queue when it is missing or older than QUEUE_MAX_AGE_MS, then judge it now.
+  let items = await io.readJson<WorkItems>("work-items.json");
   const age = items ? now - Date.parse(items.fetchedAt) : Number.POSITIVE_INFINITY;
   if (!items || !(age <= QUEUE_MAX_AGE_MS)) {
-    loop.pending = {
-      kind: "fetch",
-      logId: await io.invokeAction(ACTIONS.fetch),
-      startedAt: now,
-    };
-    return save(ctx, "refreshing the queue");
+    const fetched = await io.runScript(ACTIONS.fetch);
+    if (fetched.exitCode !== 0) {
+      ctx.notices = withNotice(ctx.notices, { key: "fetch", kind: "error", text: `could not refresh the queue: ${runOutput(fetched)}` });
+      return save(ctx, "fetch failed");
+    }
+    ctx.notices = withoutKey(ctx.notices, "fetch");
+    items = await io.readJson<WorkItems>("work-items.json");
+    if (!items) return save(ctx, "no queue yet");
   }
 
   return judge(ctx, items);
@@ -165,63 +134,22 @@ export function runOutput(run: { stdout: string; stderr: string }): string {
   return text.length > OUTPUT_CAP ? `${text.slice(0, OUTPUT_CAP)}...` : text;
 }
 
-// Handles the outcome of a finished action run.
-async function afterRun(ctx: Ctx, pending: Pending, run: { exitCode?: number; stdout: string; stderr: string }): Promise<string> {
-  const ok = run.exitCode === 0;
-  const detail = runOutput(run);
-  const id = pending.workItemId;
-
-  if (pending.kind === "fetch") {
-    if (!ok) {
-      ctx.notices = withNotice(ctx.notices, { key: "fetch", kind: "error", text: `could not refresh the queue: ${detail}` });
-      return "fetch failed";
-    }
-    const reported = lastJson(run.stdout);
-    if (reported && typeof reported.stateDir === "string" && reported.stateDir !== ctx.io.stateDir) {
-      ctx.loop.running = false;
-      ctx.notices = withNotice(ctx.notices, {
-        key: "state-dir",
-        kind: "conflict",
-        text: `the state directory differs: the actions use ${reported.stateDir}, the mod uses ${ctx.io.stateDir}. Set HERDR_DEV_STATE_DIR in .env to the actions' directory and start again.`,
-      });
-      return "stopped: state directory differs";
-    }
-    ctx.notices = withoutKey(ctx.notices, "fetch");
-    return "queue refreshed";
-  }
-
-  if (pending.kind === "claim") {
-    if (!ok) {
-      ctx.notices = withNotice(ctx.notices, { key: `claim:${id}`, kind: "error", text: `could not claim #${id}: ${detail}` });
-      return `claim of #${id} failed`;
-    }
-    ctx.notices = withoutKey(ctx.notices, `claim:${id}`);
-    return `claimed #${id}`;
-  }
-
-  if (pending.kind === "finish") {
+// The outcome of a finish run: closes the agent's pane and reports the pull request.
+async function afterFinish(ctx: Ctx, id: number, finished: { exitCode: number | null; stdout: string; stderr: string }): Promise<string> {
+  if (finished.exitCode === 0) {
     const record = await ctx.io.readJson<AgentRecord>(`agents/wi-${id}.json`);
-    if (ok) {
-      if (record && record.closedAt === undefined) {
-        await ctx.io.closePane(record.paneId);
-        await ctx.io.writeJson(`agents/wi-${id}.json`, { ...record, closedAt: ctx.now });
-      }
-      const reported = lastJson(run.stdout);
-      const prUrl = typeof reported?.prUrl === "string" ? reported.prUrl : "";
-      ctx.notices = withNotice(ctx.notices, { key: `done:${id}`, kind: "info", text: `#${id} is Done${prUrl ? `: ${prUrl}` : ""}` });
-      return `#${id} done`;
+    if (record && record.closedAt === undefined) {
+      await ctx.io.closePane(record.paneId);
+      await ctx.io.writeJson(`agents/wi-${id}.json`, { ...record, closedAt: ctx.now });
     }
-    ctx.notices = withNotice(ctx.notices, { key: `finish:${id}`, kind: "error", text: `could not finish #${id}: ${detail}` });
-    return `finish of #${id} failed`;
+    const reported = lastJson(finished.stdout);
+    const prUrl = typeof reported?.prUrl === "string" ? reported.prUrl : "";
+    ctx.notices = withoutKey(ctx.notices, `finish:${id}`);
+    ctx.notices = withNotice(ctx.notices, { key: `done:${id}`, kind: "info", text: `#${id} is Done${prUrl ? `: ${prUrl}` : ""}` });
+    return `#${id} done`;
   }
-
-  // reset
-  if (!ok) {
-    ctx.notices = withNotice(ctx.notices, { key: `reset:${id}`, kind: "error", text: `could not reset #${id}: ${detail}` });
-    return `reset of #${id} failed`;
-  }
-  ctx.notices = withoutKey(ctx.notices, `reset:${id}`);
-  return `reset #${id}`;
+  ctx.notices = withNotice(ctx.notices, { key: `finish:${id}`, kind: "error", text: `could not finish #${id}: ${runOutput(finished)}` });
+  return `finish of #${id} failed`;
 }
 
 // Judges the flags and the queue, then starts at most one step.
@@ -263,8 +191,7 @@ async function judge(ctx: Ctx, items: WorkItems): Promise<TickResult> {
     }
   }
 
-  // A run that is still pending or is waiting on an item blocks new work. Each tick
-  // advances at most one step, so one action is in flight at a time.
+  // Unfinished flags block new work. Each tick runs at most one step.
   const inProgress = [...flags.values()].filter((f) => f.status !== "done").sort((a, b) => a.workItemId - b.workItemId);
   for (const flag of inProgress) {
     const step = await handleInProgress(ctx, flag, byId);
@@ -311,8 +238,16 @@ async function judge(ctx: Ctx, items: WorkItems): Promise<TickResult> {
     updatedAt: started,
   } satisfies Flag);
   await io.writeRequest("claim", { workItemId: top.id });
-  loop.pending = { kind: "claim", logId: await io.invokeAction(ACTIONS.claim), workItemId: top.id, startedAt: ctx.now };
-  return save(ctx, `claiming #${top.id}`);
+  const claimed = await io.runScript(ACTIONS.claim);
+  if (claimed.exitCode !== 0) {
+    ctx.notices = withNotice(ctx.notices, { key: `claim:${top.id}`, kind: "error", text: `could not claim #${top.id}: ${runOutput(claimed)}` });
+    return save(ctx, `claim of #${top.id} failed`);
+  }
+  ctx.notices = withoutKey(ctx.notices, `claim:${top.id}`);
+  const flag = await io.readJson<Flag>(`flags/wi-${top.id}.json`);
+  if (!flag || flag.status !== "doing") return save(ctx, `claim of #${top.id} left no doing flag`);
+  const agentOutcome = await startAgent(ctx, flag, top);
+  return save(ctx, agentOutcome ?? `claimed #${top.id}`);
 }
 
 // Returns the outcome when this flag caused a step, or undefined when it only waits.
@@ -327,8 +262,7 @@ async function handleInProgress(ctx: Ctx, flag: Flag, byId: Map<number, WorkItem
 
   if (flag.status === "finishing") {
     if (age > FINISH_RETRY_MS) {
-      await startFinish(ctx, flag);
-      return `retrying finish of #${id}`;
+      return startFinish(ctx, flag);
     }
     return undefined;
   }
@@ -369,8 +303,7 @@ async function handleDoing(ctx: Ctx, flag: Flag, item: WorkItem | undefined): Pr
   if (status === "idle" || status === "done") {
     if (result) {
       if (result.status === "success") {
-        await startFinish(ctx, flag);
-        return `finishing #${id}`;
+        return startFinish(ctx, flag);
       }
       ctx.notices = withNotice(ctx.notices, {
         key: `failed:${id}`,
@@ -451,13 +384,13 @@ async function startAgent(ctx: Ctx, flag: Flag, item: WorkItem | undefined): Pro
   return `started the agent for #${id}`;
 }
 
-// Moves the flag to finishing (unless it already is) and starts the finish action.
-async function startFinish(ctx: Ctx, flag: Flag): Promise<void> {
+// Moves the flag to finishing, runs the finish script, and waits for its result.
+async function startFinish(ctx: Ctx, flag: Flag): Promise<string> {
   const id = flag.workItemId;
   const updated: Flag = { ...flag, status: "finishing", updatedAt: new Date(ctx.now).toISOString() };
   await ctx.io.writeJson(`flags/wi-${id}.json`, updated);
   await ctx.io.writeRequest("finish", { workItemId: id });
-  ctx.loop.pending = { kind: "finish", logId: await ctx.io.invokeAction(ACTIONS.finish), workItemId: id, startedAt: ctx.now };
+  return afterFinish(ctx, id, await ctx.io.runScript(ACTIONS.finish));
 }
 
 // Ends a flag: closes the agent's pane, then has the reset action archive the flag and set To Do.
@@ -470,8 +403,12 @@ async function reset(ctx: Ctx, flag: Flag, reason: string): Promise<string> {
     await io.writeJson(`agents/wi-${id}.json`, { ...record, closedAt: ctx.now });
   }
   await io.writeRequest("reset", { workItemId: id, reason });
-  ctx.loop.pending = { kind: "reset", logId: await io.invokeAction(ACTIONS.reset), workItemId: id, startedAt: ctx.now };
-  ctx.notices = withNotice(ctx.notices, { key: `reset-reason:${id}`, kind: "info", text: `#${id} is being reset: ${reason}` });
+  const reset = await io.runScript(ACTIONS.reset);
+  if (reset.exitCode !== 0) {
+    ctx.notices = withNotice(ctx.notices, { key: `reset:${id}`, kind: "error", text: `could not reset #${id}: ${runOutput(reset)}` });
+    return `reset of #${id} failed`;
+  }
+  ctx.notices = withNotice(ctx.notices, { key: `reset-reason:${id}`, kind: "info", text: `#${id} was reset: ${reason}` });
   return `resetting #${id}: ${reason}`;
 }
 
@@ -540,6 +477,6 @@ async function save(ctx: Ctx, outcome: string): Promise<TickResult> {
     stop: !ctx.loop.running,
     notices: current,
     newNotices: current.filter((n) => !seen.has(n.key)),
-    followUp: ctx.loop.pending !== undefined || ctx.followUp,
+    followUp: ctx.followUp,
   };
 }
