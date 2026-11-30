@@ -1,19 +1,37 @@
 // The real Io, built from plain engine wrappers (Prims). Herdr CLI calls, the state
 // directory, and Claude's trust setting. See hooks/register.tsx for where Prims come from.
 
-import type { AgentStatus, Io, Prims, RunResult, StartResult } from "./types";
+import type { AgentStatus, Io, Prims, StartResult } from "./types";
 import { isUnder } from "./tick";
 
 export const PLUGIN_ID = "dev.automation";
 
-// The state directory: an explicit HERDR_DEV_STATE_DIR, else Herdr's default location.
-// The actions check this against the directory Herdr gives them, and refuse to run
-// when the two differ.
-export async function resolveStateDir(prims: Prims): Promise<string> {
+// Watchdog for one script run. A run still going after this is stopped and reported.
+export const SCRIPT_TIMEOUT_MS = 30 * 60_000;
+
+// The folder for all state: HERDR_DEV_STATE_DIR if set, else Herdr's default location.
+export async function baseStateDir(prims: Prims): Promise<string> {
   const explicit = await prims.env.devStateDir();
   if (explicit) return explicit;
   const xdg = (await prims.env.xdgStateHome()) || `${(await prims.env.home()) ?? ""}/.local/state`;
   return `${xdg}/herdr/plugins/${PLUGIN_ID}`;
+}
+
+// A readable key for a repo: its folder name plus a short hash of its full path, so two
+// repos with the same folder name never share state.
+export function projectKey(repoRoot: string): string {
+  const name = repoRoot.split("/").filter(Boolean).pop() ?? "project";
+  let h = 2166136261;
+  for (let i = 0; i < repoRoot.length; i++) {
+    h ^= repoRoot.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `${name}-${(h >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+// The folder holding one project's state. Each project's loop and picker use only this folder.
+export async function projectStateDir(prims: Prims, repoRoot: string): Promise<string> {
+  return `${await baseStateDir(prims)}/projects/${projectKey(repoRoot)}`;
 }
 
 async function runJson(
@@ -31,7 +49,8 @@ async function runJson(
   return { exitCode: r.exitCode, value, stdout: r.stdout, stderr: r.stderr };
 }
 
-export function makeIo(prims: Prims, stateDir: string): Io {
+// repoRoot is the project the scripts act on: they run with it as their working directory.
+export function makeIo(prims: Prims, stateDir: string, repoRoot: string): Io {
   const at = (rel: string) => `${stateDir}/${rel}`;
 
   return {
@@ -68,26 +87,12 @@ export function makeIo(prims: Prims, stateDir: string): Io {
       await prims.write(at(`requests/${action}.json`), JSON.stringify(value) + "\n");
     },
 
-    async invokeAction(action: string): Promise<string> {
-      const r = await runJson(prims, ["herdr", "plugin", "action", "invoke", action, "--plugin", PLUGIN_ID]);
-      const logId = r.value?.result?.log?.log_id;
-      if (r.exitCode !== 0 || typeof logId !== "string") {
-        throw new Error(`could not start ${action}: ${r.stderr.trim() || r.stdout.trim()}`);
-      }
-      return logId;
-    },
-
-    async runStatus(logId: string): Promise<RunResult | undefined> {
-      const r = await runJson(prims, ["herdr", "plugin", "log", "list", "--plugin", PLUGIN_ID, "--limit", "200"]);
-      const logs: Array<Record<string, any>> = r.value?.result?.logs ?? [];
-      const log = logs.find((l) => l.log_id === logId);
-      if (!log) return undefined;
-      return {
-        status: String(log.status ?? "unknown"),
-        exitCode: typeof log.exit_code === "number" ? log.exit_code : undefined,
-        stdout: String(log.stdout ?? ""),
-        stderr: String(log.stderr ?? ""),
-      };
+    async runScript(name: string) {
+      return prims.spawn(["bun", "run", `${prims.pluginRoot()}/scripts/${name}.ts`], {
+        cwd: repoRoot,
+        env: { HERDR_DEV_STATE_DIR: stateDir },
+        timeoutMs: SCRIPT_TIMEOUT_MS,
+      });
     },
 
     async agentStatus(agentName: string): Promise<AgentStatus | undefined> {

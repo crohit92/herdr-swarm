@@ -1,16 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import { PICK_RESULT_FILE, pickTick, noticeFor, textKey, type PickIo, type PickResult, type PickState } from "./pick";
-import type { RunResult } from "./types";
+import type { ScriptResult } from "./types";
 
 const T0 = Date.parse("2026-11-30T14:00:00Z");
+
+const ok = (): ScriptResult => ({ exitCode: 0, stdout: "", stderr: "", timedOut: false });
 
 class FakePickIo implements PickIo {
   readonly stateDir = "/state";
   clock = T0;
   files = new Map<string, unknown>();
-  runs = new Map<string, RunResult>();
-  invoked: string[] = [];
-  private seq = 0;
+  handler: (io: FakePickIo) => ScriptResult | Promise<ScriptResult> = () => ok();
+  ran: string[] = [];
   now() {
     return this.clock;
   }
@@ -20,23 +21,15 @@ class FakePickIo implements PickIo {
   async writeJson(rel: string, value: unknown) {
     this.files.set(rel, structuredClone(value));
   }
-  async invokeAction(action: string) {
-    this.invoked.push(action);
-    const id = `pick-${++this.seq}`;
-    this.runs.set(id, { status: "running", stdout: "", stderr: "" });
-    return id;
-  }
-  async runStatus(id: string) {
-    return this.runs.get(id);
+  async runScript(name: string): Promise<ScriptResult> {
+    this.ran.push(name);
+    return this.handler(this);
   }
   setState(state: PickState) {
     this.files.set("pick.json", state);
   }
   setResult(result: PickResult) {
     this.files.set(PICK_RESULT_FILE, result);
-  }
-  finish(id: string, exitCode: number, stderr = "") {
-    this.runs.set(id, { status: exitCode === 0 ? "succeeded" : "failed", exitCode, stdout: "", stderr });
   }
 }
 
@@ -51,33 +44,23 @@ const result = (over: Partial<PickResult> = {}): PickResult => ({
 });
 
 describe("pickTick", () => {
-  test("a stopped pick loop does nothing", async () => {
+  test("a stopped picker does nothing and says so", async () => {
     const io = new FakePickIo();
     io.setState({ running: false });
     const r = await pickTick(io);
     expect(r.stop).toBe(true);
-    expect(io.invoked).toEqual([]);
+    expect(io.ran).toEqual([]);
   });
 
-  test("a running loop starts a check, then waits for it", async () => {
+  test("a running picker runs the script and reports the promotion", async () => {
     const io = new FakePickIo();
     io.setState({ running: true });
-    const first = await pickTick(io);
-    expect(io.invoked).toEqual(["dev-pick-work"]);
-    expect(first.outcome).toBe("checking for work");
-    const second = await pickTick(io);
-    expect(second.outcome).toBe("checking for work");
-    expect(io.invoked.length).toBe(1);
-  });
-
-  test("a finished promotion is reported once as a notice", async () => {
-    const io = new FakePickIo();
-    io.setState({ running: true });
-    await pickTick(io);
-    const id = (io.files.get("pick.json") as PickState).pending!.logId;
-    io.setResult(result({ promoted: 7, reason: "promote #7 to Committed" }));
-    io.finish(id, 0);
+    io.handler = (f) => {
+      f.setResult(result({ promoted: 7, reason: "promote #7 to Committed" }));
+      return ok();
+    };
     const r = await pickTick(io);
+    expect(io.ran).toEqual(["dev-pick-work"]);
     expect(r.outcome).toBe("promoted #7");
     expect(r.notices[0]?.key).toBe("promoted:7");
     expect(r.newNotices.map((n) => n.key)).toEqual(["promoted:7"]);
@@ -86,52 +69,47 @@ describe("pickTick", () => {
   test("the same 'nothing found' answer does not raise a new notice each minute", async () => {
     const io = new FakePickIo();
     io.setState({ running: true });
-    await pickTick(io);
-    const first = (io.files.get("pick.json") as PickState).pending!.logId;
-    io.setResult(result());
-    io.finish(first, 0);
-    const a = await pickTick(io);
-    expect(a.newNotices.length).toBe(1);
-
-    io.setState({ ...(io.files.get("pick.json") as PickState), running: true });
-    await pickTick(io);
-    const second = (io.files.get("pick.json") as PickState).pending!.logId;
+    io.handler = (f) => {
+      f.setResult(result({ at: new Date(f.clock + 1000).toISOString() }));
+      return ok();
+    };
+    const first = await pickTick(io);
+    expect(first.newNotices.length).toBe(1);
     io.clock = T0 + 60_000;
-    io.setResult(result({ at: new Date(T0 + 61_000).toISOString() }));
-    io.finish(second, 0);
-    const b = await pickTick(io);
-    expect(b.newNotices).toEqual([]);
+    io.handler = (f) => {
+      f.setResult(result({ at: new Date(f.clock + 1000).toISOString() }));
+      return ok();
+    };
+    const second = await pickTick(io);
+    expect(second.newNotices).toEqual([]);
   });
 
-  test("a failed check shows its output as an error", async () => {
+  test("a failed script shows its output as an error", async () => {
     const io = new FakePickIo();
     io.setState({ running: true });
-    await pickTick(io);
-    const id = (io.files.get("pick.json") as PickState).pending!.logId;
-    io.finish(id, 1, "ERROR: az could not read the links");
+    io.handler = () => ({ exitCode: 1, stdout: "", stderr: "ERROR: az could not read the links", timedOut: false });
     const r = await pickTick(io);
     expect(r.notices[0]?.kind).toBe("error");
     expect(r.notices[0]?.text).toContain("az could not read the links");
   });
 
-  test("a result older than the check it belongs to is not used", async () => {
+  test("a script stopped by the watchdog is reported as timed out", async () => {
     const io = new FakePickIo();
     io.setState({ running: true });
-    await pickTick(io);
-    const id = (io.files.get("pick.json") as PickState).pending!.logId;
-    io.setResult(result({ at: new Date(T0 - 60_000).toISOString() }));
-    io.finish(id, 0);
+    io.handler = () => ({ exitCode: null, stdout: "", stderr: "", timedOut: true });
     const r = await pickTick(io);
-    expect(r.outcome).toBe("pick check wrote no result");
+    expect(r.outcome).toBe("pick check timed out");
   });
 
-  test("a check still running after 10 minutes is given up", async () => {
+  test("a result older than this check is not used", async () => {
     const io = new FakePickIo();
-    io.setState({ running: true, pending: { logId: "stuck", startedAt: T0 } });
-    io.runs.set("stuck", { status: "running", stdout: "", stderr: "" });
-    io.clock = T0 + 11 * 60_000;
+    io.setState({ running: true });
+    io.handler = (f) => {
+      f.setResult(result({ at: new Date(T0 - 60_000).toISOString() }));
+      return ok();
+    };
     const r = await pickTick(io);
-    expect(r.outcome).toBe("pick check stalled");
+    expect(r.outcome).toBe("pick check wrote no result");
   });
 });
 
