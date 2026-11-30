@@ -36,6 +36,10 @@ export const register: Register = on => {
         const timer = $.clock.every(ms, fn);
         return () => timer.cancel();
       },
+      after: (ms, fn) => {
+        const timer = $.clock.after(ms, fn);
+        return () => timer.cancel();
+      },
     };
     const publish = async (result: TickResult) => {
       await update($, status, () => result.outcome);
@@ -76,6 +80,10 @@ export const register: Register = on => {
       run: (argv, timeoutMs) => $.process.run(argv, { timeoutMs }),
       every: (ms, fn) => {
         const timer = $.clock.every(ms, fn);
+        return () => timer.cancel();
+      },
+      after: (ms, fn) => {
+        const timer = $.clock.after(ms, fn);
         return () => timer.cancel();
       },
     };
