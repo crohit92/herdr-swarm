@@ -60,15 +60,15 @@ describe("decidePick", () => {
     expect(d.promote).toBe(2);
   });
 
-  test("a completed predecessor with no loop flag is satisfied and reported as unverified", () => {
+  test("a completed predecessor with no recorded PR blocks its successor", () => {
     const d = decidePick(
       input({
         items: [item(1, "Done"), item(2, "To Do")],
         links: [{ pred: 1, succ: 2 }],
       }),
     );
-    expect(d.promote).toBe(2);
-    expect(d.unverified).toEqual([1]);
+    expect(d.promote).toBeUndefined();
+    expect(d.blocked[0]?.reasons[0]).toContain("has no recorded PR");
   });
 
   test("a predecessor whose PR state cannot be read blocks the successor", () => {

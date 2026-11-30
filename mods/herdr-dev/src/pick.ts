@@ -28,7 +28,6 @@ export type PickResult = {
   promoted: number | null;
   reason: string;
   eligible: number[];
-  unverified: number[];
   blocked: Array<{ id: number; reasons: string[] }>;
 };
 

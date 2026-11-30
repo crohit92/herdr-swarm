@@ -71,7 +71,6 @@ try {
     promoted,
     reason,
     eligible: decision.eligible,
-    unverified: decision.unverified,
     blocked: decision.blocked,
   };
   await writeJson(join(dir, "pick-result.json"), result);
