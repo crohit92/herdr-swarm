@@ -124,7 +124,8 @@ export function makeIo(prims: Prims, stateDir: string): Io {
         ["herdr", "agent", "start", agentName, "--kind", "claude", "--pane", paneId, "--", "--dangerously-skip-permissions"],
         120_000,
       );
-      if (r.exitCode === 0 && r.value?.type === "agent_started") return { ok: true };
+      // A successful start answers { result: { type: "agent_started" } }; errors are top-level { error }.
+      if (r.exitCode === 0 && r.value?.result?.type === "agent_started") return { ok: true };
       const code = r.value?.error?.code;
       const message = r.value?.error?.message ?? (r.stderr.trim() || "the agent did not start");
       return { ok: false, notReady: code === "agent_not_ready", message };

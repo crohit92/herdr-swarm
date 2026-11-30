@@ -4,7 +4,6 @@
 // item list and the flags; the mod reads them and decides what runs next.
 // See docs/herdr-dev-design.html for the full design.
 
-import { $ } from "bun";
 import { mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -225,14 +224,16 @@ export function htmlToText(html: string): string {
 }
 
 // Runs a command with no shell and returns its output. Never throws on a non-zero exit.
-export async function run(argv: string[], cwd?: string) {
-  const result = cwd
-    ? await $`${argv}`.cwd(cwd).quiet().nothrow()
-    : await $`${argv}`.quiet().nothrow();
+// A command still running after timeoutMs is killed, so a stalled network call cannot
+// hold a plugin action forever.
+export async function run(argv: string[], cwd?: string, timeoutMs = 120_000) {
+  const proc = Bun.spawn(argv, { cwd, stdout: "pipe", stderr: "pipe", timeout: timeoutMs });
+  const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+  const exitCode = await proc.exited;
   return {
-    exitCode: result.exitCode,
-    stdout: result.stdout.toString(),
-    stderr: result.stderr.toString(),
+    exitCode,
+    stdout,
+    stderr: proc.killed ? `${stderr}timed out after ${timeoutMs / 1000} seconds\n` : stderr,
   };
 }
 

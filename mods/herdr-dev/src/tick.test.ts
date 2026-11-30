@@ -152,6 +152,27 @@ describe("loop control", () => {
     expect(io.loop().pending?.kind).toBe("fetch");
   });
 
+  test("a run still running after 15 minutes is given up, and the loop carries on", async () => {
+    const io = new FakeIo();
+    io.setQueue([todo(3)]);
+    io.setLoop({ lastJudgedFetchedAt: OLD, pending: { kind: "fetch", logId: "L-stuck", startedAt: T0 } });
+    io.runs.set("L-stuck", { status: "running", stdout: "", stderr: "" });
+    io.clock = T0 + 16 * 60_000;
+    await tick(io, PROJECT);
+    expect(io.notices().some((n) => n.key === "stalled-run:L-stuck" && n.kind === "error")).toBe(true);
+    expect(io.loop().pending?.logId).not.toBe("L-stuck");
+  });
+
+  test("a run that is still running within 15 minutes is waited for", async () => {
+    const io = new FakeIo();
+    io.setLoop({ lastJudgedFetchedAt: OLD, pending: { kind: "fetch", logId: "L-slow", startedAt: T0 } });
+    io.runs.set("L-slow", { status: "running", stdout: "", stderr: "" });
+    io.clock = T0 + 5 * 60_000;
+    const r = await tick(io, PROJECT);
+    expect(r.outcome).toBe("waiting for fetch");
+    expect(io.invoked).toEqual([]);
+  });
+
   test("a fresh queue is judged on the first run, without fetching again", async () => {
     const io = new FakeIo();
     io.setQueue([todo(3)]);
@@ -538,6 +559,7 @@ describe("helpers", () => {
     expect(text).toContain("#9");
     expect(text).toContain("CSV export.");
     expect(text).toContain("Do not push");
+    expect(text).toContain("docs/");
     expect(text).toContain("/state/results/wi-9.json");
     expect(text).toContain("previous attempt");
   });

@@ -25,6 +25,7 @@ export const GRACE_MS = 2 * 60_000; // a new agent may take this long to start w
 export const CLAIM_TIMEOUT_MS = 5 * 60_000; // a claim that has not finished is hanging
 export const FINISH_RETRY_MS = 10 * 60_000; // a finish that has not finished is retried
 export const RUN_LOOKUP_TIMEOUT_MS = 2 * 60_000; // a run missing from the plugin log is given up
+export const RUN_STALL_TIMEOUT_MS = 15 * 60_000; // a run still "running" after this long is given up
 
 export const ACTIONS = {
   fetch: "dev-fetch-work-items",
@@ -70,6 +71,8 @@ export function buildPrompt(item: WorkItem, flag: Flag, resultPath: string, resu
     `Work only inside this worktree: ${flag.worktree}`,
     `Branch: ${flag.branch}`,
     "",
+    "Before coding, read the project's README and any docs/ folder in this worktree. The specification is there.",
+    "Keep .env files and dependency folders (such as node_modules) out of git.",
     "Do this:",
     "1. Implement the work item in this worktree.",
     "2. Run the project's tests and fix any failures you caused.",
@@ -103,17 +106,23 @@ export async function tick(io: Io, project: ActiveProject): Promise<TickResult> 
   if (loop.pending) {
     const pending = loop.pending;
     const run = await io.runStatus(pending.logId);
-    if (!run || run.status === "running") {
-      if (!run && now - pending.startedAt > RUN_LOOKUP_TIMEOUT_MS) {
-        ctx.notices = withNotice(ctx.notices, {
-          key: `lost-run:${pending.logId}`,
-          kind: "error",
-          text: `${pending.kind} run ${pending.logId} was not found in the plugin log; it was given up`,
-        });
-        loop.pending = undefined;
-      } else {
-        return save(ctx, `waiting for ${pending.kind}`);
-      }
+    const age = now - pending.startedAt;
+    if (!run && age > RUN_LOOKUP_TIMEOUT_MS) {
+      ctx.notices = withNotice(ctx.notices, {
+        key: `lost-run:${pending.logId}`,
+        kind: "error",
+        text: `${pending.kind} run ${pending.logId} was not found in the plugin log; it was given up`,
+      });
+      loop.pending = undefined;
+    } else if (run?.status === "running" && age > RUN_STALL_TIMEOUT_MS) {
+      ctx.notices = withNotice(ctx.notices, {
+        key: `stalled-run:${pending.logId}`,
+        kind: "error",
+        text: `${pending.kind} run ${pending.logId} has been running for over ${Math.round(RUN_STALL_TIMEOUT_MS / 60_000)} minutes and was given up. Check the process and the plugin log.`,
+      });
+      loop.pending = undefined;
+    } else if (!run || run.status === "running") {
+      return save(ctx, `waiting for ${pending.kind}`);
     } else {
       loop.pending = undefined;
       const outcome = await afterRun(ctx, pending, run);
