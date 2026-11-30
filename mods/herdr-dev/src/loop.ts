@@ -88,6 +88,8 @@ export async function startLoop(prims: Prims, publish: Publish): Promise<string>
     intervalSeconds: settings.intervalSeconds,
     baseBranch: settings.baseBranch,
     maxAttempts: settings.maxAttempts,
+    maxItems: settings.maxItems,
+    readyState: settings.readyState,
     stateDir,
     startedAt: new Date().toISOString(),
   };

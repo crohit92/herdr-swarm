@@ -49,6 +49,8 @@ export type ActiveProject = {
   intervalSeconds: number;
   baseBranch: string;
   maxAttempts: number;
+  maxItems: number;
+  readyState: string;
   stateDir: string;
   startedAt: string;
 };
@@ -154,7 +156,7 @@ export function parseEnv(text: string): Record<string, string> {
 }
 
 // Settings the mod needs from the target project's .env, with their rules.
-export function readProjectSettings(env: Record<string, string>): Omit<ActiveProject, "repoRoot" | "stateDir" | "startedAt"> {
+export function readProjectSettings(env: Record<string, string>): Omit<ActiveProject, "repoRoot" | "azureProject" | "stateDir" | "startedAt"> {
   const errors: string[] = [];
   const interval = Number(env.HERDR_DEV_INTERVAL_SECONDS);
   if (!env.HERDR_DEV_INTERVAL_SECONDS) errors.push("HERDR_DEV_INTERVAL_SECONDS is required");
@@ -162,6 +164,9 @@ export function readProjectSettings(env: Record<string, string>): Omit<ActivePro
 
   const maxAttempts = env.HERDR_DEV_MAX_ATTEMPTS ? Number(env.HERDR_DEV_MAX_ATTEMPTS) : 3;
   if (!Number.isInteger(maxAttempts) || maxAttempts < 1) errors.push("HERDR_DEV_MAX_ATTEMPTS must be a positive integer");
+
+  const maxItems = env.HERDR_DEV_MAX_ITEMS ? Number(env.HERDR_DEV_MAX_ITEMS) : 1;
+  if (!Number.isInteger(maxItems) || maxItems < 1) errors.push("HERDR_DEV_MAX_ITEMS must be a positive integer");
 
   if (!env.AZURE_DEVOPS_ORG) errors.push("AZURE_DEVOPS_ORG is required");
   if (!env.AZURE_DEVOPS_PROJECT) errors.push("AZURE_DEVOPS_PROJECT is required");
@@ -171,6 +176,8 @@ export function readProjectSettings(env: Record<string, string>): Omit<ActivePro
     intervalSeconds: interval,
     baseBranch: env.HERDR_DEV_BASE_BRANCH || "main",
     maxAttempts,
+    maxItems,
+    readyState: env.HERDR_DEV_READY_STATE || "To Do",
   };
 }
 
@@ -200,13 +207,14 @@ export function worktreePath(repoRoot: string, id: number): string {
 }
 
 // Azure WIQL for the mod's queue: my items in this project, in the three states.
-// IDs of the To Do items in the project, in start order: smallest priority number, then smallest id.
-// Azure's query returns every match, so the caller keeps only the first and reads that item alone.
-export function nextTodoWiql(project: string): string {
+// IDs of the items in the ready state, in start order: smallest priority number, then smallest id.
+// Azure's query returns every match, so the caller keeps only the first few and reads those.
+export function readyWiql(project: string, state: string): string {
   const literal = `'${project.replace(/'/g, "''")}'`;
+  const stateLiteral = `'${state.replace(/'/g, "''")}'`;
   return (
     "SELECT [System.Id] FROM WorkItems " +
-    `WHERE [System.AssignedTo] = @Me AND [System.TeamProject] = ${literal} AND [System.State] = 'To Do' ` +
+    `WHERE [System.AssignedTo] = @Me AND [System.TeamProject] = ${literal} AND [System.State] = ${stateLiteral} ` +
     "ORDER BY [Microsoft.VSTS.Common.Priority] ASC, [System.Id] ASC"
   );
 }
@@ -250,13 +258,14 @@ export const azure = {
     const r = await run(["az", "boards", "work-item", "update", "--id", String(id), "--state", state, "-o", "none"]);
     if (r.exitCode !== 0) throw new DevError(`az could not set work item ${id} to ${state}: ${r.stderr.trim()}`);
   },
-  // The next To Do item, read by id. Undefined when none is waiting.
-  async nextToDo(project: string): Promise<WorkItem | undefined> {
-    const r = await run(["az", "boards", "query", "--wiql", nextTodoWiql(project), "--project", project, "-o", "json"]);
+  // The next ready items, up to count, read by id, in start order. Empty when none is waiting.
+  async readyItems(project: string, state: string, count: number): Promise<WorkItem[]> {
+    const r = await run(["az", "boards", "query", "--wiql", readyWiql(project, state), "--project", project, "-o", "json"]);
     if (r.exitCode !== 0) throw new DevError(`az boards query failed: ${r.stderr.trim()}`);
     const rows = JSON.parse(r.stdout || "[]") as Array<{ id: number }>;
-    if (rows.length === 0) return undefined;
-    return azure.show(rows[0]!.id);
+    const items: WorkItem[] = [];
+    for (const row of rows.slice(0, count)) items.push(await azure.show(row.id));
+    return items;
   },
   // One work item by id, with the fields the loop uses.
   async show(id: number): Promise<WorkItem> {

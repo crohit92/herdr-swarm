@@ -39,6 +39,8 @@ export type ActiveProject = {
   intervalSeconds: number;
   baseBranch: string;
   maxAttempts: number;
+  maxItems: number;
+  readyState: string;
   stateDir: string;
   startedAt: string;
 };

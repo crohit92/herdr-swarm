@@ -255,27 +255,31 @@ async function judge(ctx: Ctx, items: WorkItems): Promise<TickResult> {
       mismatch(ctx, flag.workItemId, `the flag is ${flag.status} but #${flag.workItemId} was not read from Azure`);
       continue;
     }
-    const expected = expectedStates(flag.status);
+    const expected = expectedStates(flag.status, ctx.project.readyState);
     if (!expected.includes(item.state)) {
       mismatch(ctx, flag.workItemId, `the flag is ${flag.status} but Azure says "${item.state}" (expected ${expected.join(" or ")})`);
     }
   }
 
-  // One run at a time: any flag still in progress blocks new work.
+  // A run that is still pending or is waiting on an item blocks new work. Each tick
+  // advances at most one step, so one action is in flight at a time.
   const inProgress = [...flags.values()].filter((f) => f.status !== "done").sort((a, b) => a.workItemId - b.workItemId);
   for (const flag of inProgress) {
     const step = await handleInProgress(ctx, flag, byId);
     if (step) return save(ctx, step);
   }
-  if (inProgress.length > 0) {
+
+  // The hard limit: no more items start while the unfinished ones fill the limit.
+  if (inProgress.length >= ctx.project.maxItems) {
     return save(ctx, `waiting: ${inProgress.map((f) => `#${f.workItemId} ${f.status}`).join(", ")}`);
   }
 
-  // Pick the top To Do item. Smaller priority number wins, then smaller id.
-  const todo = items.items.filter((i) => i.state === "To Do").sort(byPriority);
-  if (todo.length === 0) return save(ctx, "skipped: no To Do items");
+  // Pick the next ready item. Smaller priority number wins, then smaller id.
+  const ready = items.items.filter((i) => i.state === ctx.project.readyState).sort(byPriority);
+  if (ready.length === 0) return save(ctx, `skipped: no ${ctx.project.readyState} items`);
 
-  const top = todo[0]!;
+  // The first ready item decides: if it already has a flag, nothing below it starts.
+  const top = ready[0]!;
   if (flags.has(top.id)) {
     const flag = flags.get(top.id)!;
     ctx.notices = withNotice(ctx.notices, {
@@ -469,10 +473,10 @@ async function reset(ctx: Ctx, flag: Flag, reason: string): Promise<string> {
   return `resetting #${id}: ${reason}`;
 }
 
-function expectedStates(status: Flag["status"]): string[] {
+function expectedStates(status: Flag["status"], readyState: string): string[] {
   switch (status) {
     case "claiming":
-      return ["To Do", "Doing"];
+      return [readyState, "Doing"];
     case "doing":
       return ["Doing"];
     case "finishing":

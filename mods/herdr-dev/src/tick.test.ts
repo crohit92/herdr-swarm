@@ -10,6 +10,8 @@ const PROJECT: ActiveProject = {
   intervalSeconds: 60,
   baseBranch: "main",
   maxAttempts: 3,
+  maxItems: 1,
+  readyState: "To Do",
   stateDir: "/state",
   startedAt: "2026-11-26T09:00:00Z",
 };
@@ -150,6 +152,41 @@ describe("loop control", () => {
     expect(io.invoked).toEqual(["dev-fetch-work-items"]);
     expect(r.outcome).toBe("refreshing the queue");
     expect(io.loop().pending?.kind).toBe("fetch");
+  });
+
+  test("with a limit of two, a second item starts while one is in progress", async () => {
+    const io = new FakeIo();
+    io.setQueue([todo(3)]);
+    io.setFlag(flagAt(9, "doing", T0));
+    io.files.set("agents/wi-9.json", { workItemId: 9, agentName: "wi-9", paneId: "p", worktree: "/x", startedAt: T0, sawWorking: true, promptSent: true });
+    io.agents.set("wi-9", "working");
+    io.setLoop({ lastJudgedFetchedAt: OLD });
+    const r = await tick(io, { ...PROJECT, maxItems: 2 });
+    expect(io.requests.get("claim")).toEqual({ workItemId: 3 });
+    expect(r.outcome).toBe("claiming #3");
+  });
+
+  test("the limit is a hard cap: with as many unfinished items as the limit, nothing more starts", async () => {
+    const io = new FakeIo();
+    io.setQueue([todo(3)]);
+    io.setFlag(flagAt(9, "doing", T0));
+    io.setFlag(flagAt(8, "doing", T0));
+    io.files.set("agents/wi-9.json", { workItemId: 9, agentName: "wi-9", paneId: "p", worktree: "/x", startedAt: T0, sawWorking: true, promptSent: true });
+    io.files.set("agents/wi-8.json", { workItemId: 8, agentName: "wi-8", paneId: "q", worktree: "/y", startedAt: T0, sawWorking: true, promptSent: true });
+    io.agents.set("wi-9", "working");
+    io.agents.set("wi-8", "working");
+    io.setLoop({ lastJudgedFetchedAt: OLD });
+    const r = await tick(io, { ...PROJECT, maxItems: 2 });
+    expect(io.invoked).toEqual([]);
+    expect(r.outcome.startsWith("waiting:")).toBe(true);
+  });
+
+  test("only items in the configured ready state are started", async () => {
+    const io = new FakeIo();
+    io.setQueue([todo(3, { state: "To Do" }), todo(4, { state: "Ready" })]);
+    io.setLoop({ lastJudgedFetchedAt: OLD });
+    await tick(io, { ...PROJECT, readyState: "Ready" });
+    expect(io.requests.get("claim")).toEqual({ workItemId: 4 });
   });
 
   test("the loop reads one To Do item and starts only that one, even when more are waiting", async () => {
