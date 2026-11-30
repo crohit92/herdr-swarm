@@ -56,6 +56,10 @@ export const register: Register = on => {
       name: "herdr-dev",
       description: "Start, stop or inspect the herdr-dev loop: /herdr-dev start | stop | status",
     });
+    await $.command.register({
+      name: "pick-work",
+      description: "Start, stop or inspect the pick-work loop: /pick-work start | stop | status",
+    });
 
     // A loop that was running before a reload or restart carries on from its files.
     try {
