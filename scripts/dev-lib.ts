@@ -53,12 +53,15 @@ export type States = {
 
 export type ActiveProject = {
   repoRoot: string;
+  azureOrg: string;
   azureProject: string;
   intervalSeconds: number;
   baseBranch: string;
   maxAttempts: number;
   maxItems: number;
   states: States;
+  pickIntervalSeconds: number;
+  readyBuffer: number;
   stateDir: string;
   startedAt: string;
 };
@@ -164,7 +167,7 @@ export function parseEnv(text: string): Record<string, string> {
 }
 
 // Settings the mod needs from the target project's .env, with their rules.
-export function readProjectSettings(env: Record<string, string>): Omit<ActiveProject, "repoRoot" | "azureProject" | "stateDir" | "startedAt"> {
+export function readProjectSettings(env: Record<string, string>): Omit<ActiveProject, "repoRoot" | "azureProject" | "stateDir" | "startedAt"> & { pickIntervalSeconds: number; readyBuffer: number } {
   const errors: string[] = [];
   const interval = Number(env.HERDR_DEV_INTERVAL_SECONDS);
   if (!env.HERDR_DEV_INTERVAL_SECONDS) errors.push("HERDR_DEV_INTERVAL_SECONDS is required");
@@ -192,13 +195,23 @@ export function readProjectSettings(env: Record<string, string>): Omit<ActivePro
     else states[logical] = env[key];
   }
 
+  const pickIntervalSeconds = env.HERDR_DEV_PICK_INTERVAL_SECONDS ? Number(env.HERDR_DEV_PICK_INTERVAL_SECONDS) : 60;
+  if (!Number.isInteger(pickIntervalSeconds) || pickIntervalSeconds < 30) {
+    errors.push("HERDR_DEV_PICK_INTERVAL_SECONDS must be an integer of at least 30");
+  }
+  const readyBuffer = env.HERDR_DEV_READY_BUFFER ? Number(env.HERDR_DEV_READY_BUFFER) : 1;
+  if (!Number.isInteger(readyBuffer) || readyBuffer < 1) errors.push("HERDR_DEV_READY_BUFFER must be a positive integer");
+
   if (errors.length > 0) throw new DevError(errors.join("; "));
   return {
+    azureOrg: env.AZURE_DEVOPS_ORG,
     intervalSeconds: interval,
     baseBranch: env.HERDR_DEV_BASE_BRANCH || "main",
     maxAttempts,
     maxItems,
     states,
+    pickIntervalSeconds,
+    readyBuffer,
   };
 }
 
@@ -287,6 +300,51 @@ export const azure = {
     const items: WorkItem[] = [];
     for (const row of rows.slice(0, count)) items.push(await azure.show(row.id));
     return items;
+  },
+  // My items in the project, in one query, with the fields the pick decision needs.
+  async myItems(project: string): Promise<Array<{ id: number; title: string; state: string; priority?: number }>> {
+    const wiql =
+      "SELECT [System.Id], [System.Title], [System.State], [Microsoft.VSTS.Common.Priority] FROM WorkItems " +
+      `WHERE [System.AssignedTo] = @Me AND [System.TeamProject] = '${project.replace(/'/g, "''")}' ORDER BY [System.Id] ASC`;
+    const r = await run(["az", "boards", "query", "--wiql", wiql, "--project", project, "-o", "json"]);
+    if (r.exitCode !== 0) throw new DevError(`az boards query failed: ${r.stderr.trim()}`);
+    const rows = JSON.parse(r.stdout || "[]") as Array<{ id: number; fields: Record<string, unknown> }>;
+    return rows.map((row) => ({
+      id: row.id,
+      title: String(row.fields["System.Title"] ?? ""),
+      state: String(row.fields["System.State"] ?? ""),
+      priority: typeof row.fields["Microsoft.VSTS.Common.Priority"] === "number" ? (row.fields["Microsoft.VSTS.Common.Priority"] as number) : undefined,
+    }));
+  },
+  // Every predecessor -> successor link in the project, in one call to the work item query API.
+  // Azure returns the links as workItemRelations; a root row has no source and is skipped.
+  async dependencyLinks(org: string, project: string, scratchFile: string): Promise<Array<{ pred: number; succ: number }>> {
+    const body = {
+      query:
+        "SELECT [System.Id] FROM WorkItemLinks WHERE ([Source].[System.TeamProject] = '" +
+        project.replace(/'/g, "''") +
+        "') AND ([System.Links.LinkType] = 'System.LinkTypes.Dependency-Forward') MODE (MustContain)",
+    };
+    await writeJson(scratchFile, body);
+    const r = await run([
+      "az", "devops", "invoke", "--area", "wit", "--resource", "wiql", "--http-method", "POST",
+      "--route-parameters", `project=${project}`, "--api-version", "7.1", "--in-file", scratchFile,
+      "--org", org, "-o", "json",
+    ]);
+    await removeFile(scratchFile);
+    if (r.exitCode !== 0) throw new DevError(`az devops invoke (dependency links) failed: ${r.stderr.trim()}`);
+    const data = JSON.parse(r.stdout) as { workItemRelations?: Array<{ source?: { id: number } | null; target?: { id: number }; rel?: string }> };
+    const links: Array<{ pred: number; succ: number }> = [];
+    for (const rel of data.workItemRelations ?? []) {
+      if (!rel.source || !rel.target || rel.rel !== "System.LinkTypes.Dependency-Forward") continue;
+      links.push({ pred: rel.source.id, succ: rel.target.id });
+    }
+    return links;
+  },
+  // The state of the PR at a URL, through gh. Undefined when gh cannot read it.
+  async prState(url: string): Promise<string | undefined> {
+    const r = await run(["gh", "pr", "view", url, "--json", "state", "-q", ".state"]);
+    return r.exitCode === 0 ? r.stdout.trim() || undefined : undefined;
   },
   // One work item by id, with the fields the loop uses.
   async show(id: number): Promise<WorkItem> {

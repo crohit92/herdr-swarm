@@ -70,7 +70,9 @@ export async function gitRoot(prims: Prims): Promise<string> {
   return r.stdout.trim();
 }
 
-export async function startLoop(prims: Prims, publish: Publish): Promise<string> {
+// Reads the target project's .env, checks it, and records the project in the state directory.
+// Shared by /herdr-dev start and /pick-work start, so both record the same project.
+export async function recordProject(prims: Prims): Promise<{ project: ActiveProject; repo: string }> {
   const repo = await gitRoot(prims);
   const envPath = `${repo}/.env`;
   if (!(await prims.exists(envPath))) {
@@ -81,7 +83,6 @@ export async function startLoop(prims: Prims, publish: Publish): Promise<string>
   if (!env.AZURE_DEVOPS_PROJECT) throw new Error("AZURE_DEVOPS_PROJECT is required");
 
   const stateDir = await resolveStateDir(prims);
-  const io = makeIo(prims, stateDir);
   const project: ActiveProject = {
     repoRoot: repo,
     azureProject: env.AZURE_DEVOPS_PROJECT,
@@ -90,11 +91,20 @@ export async function startLoop(prims: Prims, publish: Publish): Promise<string>
     maxAttempts: settings.maxAttempts,
     maxItems: settings.maxItems,
     states: settings.states,
+    azureOrg: settings.azureOrg,
+    pickIntervalSeconds: settings.pickIntervalSeconds,
+    readyBuffer: settings.readyBuffer,
     stateDir,
     startedAt: new Date().toISOString(),
   };
-  await io.writeJson("active-project.json", project);
-  const loop = await loadLoop(prims, stateDir);
+  await makeIo(prims, stateDir).writeJson("active-project.json", project);
+  return { project, repo };
+}
+
+export async function startLoop(prims: Prims, publish: Publish): Promise<string> {
+  const { project, repo } = await recordProject(prims);
+  const io = makeIo(prims, project.stateDir);
+  const loop = await loadLoop(prims, project.stateDir);
   await io.writeJson("loop.json", { ...loop, running: true });
 
   armTimer(prims, project.intervalSeconds, publish);

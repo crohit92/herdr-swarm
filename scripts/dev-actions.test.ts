@@ -53,7 +53,7 @@ describe("pure helpers", () => {
     expect(() => readProjectSettings({ AZURE_DEVOPS_ORG: "o", AZURE_DEVOPS_PROJECT: "p", ...STATES_ENV })).toThrow("HERDR_DEV_INTERVAL_SECONDS is required");
     expect(() => readProjectSettings({ AZURE_DEVOPS_ORG: "o", AZURE_DEVOPS_PROJECT: "p", HERDR_DEV_INTERVAL_SECONDS: "10", ...STATES_ENV })).toThrow("at least 30");
     const ok = readProjectSettings({ AZURE_DEVOPS_ORG: "o", AZURE_DEVOPS_PROJECT: "p", HERDR_DEV_INTERVAL_SECONDS: "60", ...STATES_ENV });
-    expect(ok).toEqual({ intervalSeconds: 60, baseBranch: "main", maxAttempts: 3, maxItems: 1, states: STATES });
+    expect(ok).toEqual({ azureOrg: "o", intervalSeconds: 60, baseBranch: "main", maxAttempts: 3, maxItems: 1, states: STATES, pickIntervalSeconds: 60, readyBuffer: 1 });
   });
 
   test("project settings: missing Azure keys are all named", () => {

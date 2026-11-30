@@ -49,6 +49,9 @@ export type ActiveProject = {
   maxAttempts: number;
   maxItems: number;
   states: States;
+  azureOrg: string;
+  pickIntervalSeconds: number;
+  readyBuffer: number;
   stateDir: string;
   startedAt: string;
 };

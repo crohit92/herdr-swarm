@@ -59,3 +59,9 @@ command = ["bun", "run", "scripts/dev-reset-work-item.ts"]
 # A failure aborts the install. Installs the herdr-dev mod to ~/.claude/dev-mods.
 [[build]]
 command = ["bun", "run", "scripts/build-mod.ts"]
+
+[[actions]]
+id = "dev-pick-work"
+title = "pick-work: move one ready-to-start item"
+description = "Check my not-ready items and their dependencies; move one eligible item to the ready state"
+command = ["bun", "run", "scripts/dev-pick-work.ts"]
