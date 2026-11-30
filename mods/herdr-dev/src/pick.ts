@@ -7,6 +7,7 @@
 
 import { READY_BUFFER } from "./limits";
 import { errorMessage, loadProject, projectIo, recordProject } from "./loop";
+import { tickTimes } from "./status";
 import type { Io, Notice, Prims } from "./types";
 
 export const PICK_SCRIPT = "dev-pick-work";
@@ -35,6 +36,7 @@ export type PickTickResult = {
   stop: boolean;
   notices: Notice[];
   newNotices: Notice[];
+  nextInSeconds?: number;
 };
 
 // A stable short key for a text, so the same "nothing found" answer raises the same notice.
@@ -120,7 +122,7 @@ export async function runPickOnce(prims: Prims, publish: (r: PickTickResult) => 
       return;
     }
     const result = await pickTick(projectIo(prims, project));
-    await publish(result);
+    await publish({ ...result, nextInSeconds: result.stop ? undefined : project.pickIntervalSeconds });
     if (result.stop) stopPickTimer();
   } catch (err) {
     const text = `the pick check failed: ${errorMessage(err)}`;
@@ -167,7 +169,8 @@ export async function pickStatusText(prims: Prims): Promise<string> {
   const state = (await io.readJson<PickState>("pick.json")) ?? { running: false };
   const lines = [
     `running: ${state.running ? "yes" : "no"}, every ${project.pickIntervalSeconds}s, buffer ${READY_BUFFER}`,
-    `last check: ${state.lastTickAt ?? "never"}, outcome: ${state.lastOutcome ?? "none"}`,
+    ...tickTimes(state.lastTickAt, project.pickIntervalSeconds, Date.now()),
+    `outcome: ${state.lastOutcome ?? "none"}`,
   ];
   const result = await io.readJson<PickResult>(PICK_RESULT_FILE);
   if (result) lines.push(`last decision (${result.at}): ${result.reason}`);

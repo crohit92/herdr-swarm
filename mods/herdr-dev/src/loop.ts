@@ -6,6 +6,7 @@
 
 import { parseEnv, readProjectSettings } from "./config";
 import { baseStateDir, makeIo, projectStateDir } from "./io";
+import { tickTimes } from "./status";
 import { tick } from "./tick";
 import type { ActiveProject, Io, LoopState, Notice, Prims, TickResult, WorkItems } from "./types";
 
@@ -75,7 +76,7 @@ export async function runOnce(prims: Prims, publish: Publish): Promise<void> {
       return;
     }
     const result = await tick(projectIo(prims, project), project);
-    await publish(result);
+    await publish({ ...result, nextInSeconds: result.stop ? undefined : project.intervalSeconds });
     if (result.stop) stopTimer();
     else if (result.followUp) prims.after(FOLLOW_UP_MS, () => void runOnce(prims, publish));
   } catch (err) {
@@ -180,7 +181,8 @@ export async function statusText(prims: Prims): Promise<string> {
     `running: ${loop.running ? "yes" : "no"}, every ${project.intervalSeconds}s for ${project.azureProject}`,
     `repo: ${project.repoRoot}`,
     `state: ${project.stateDir}`,
-    `last tick: ${loop.lastTickAt ?? "never"}, outcome: ${loop.lastOutcome ?? "none"}`,
+    ...tickTimes(loop.lastTickAt, project.intervalSeconds, Date.now()),
+    `outcome: ${loop.lastOutcome ?? "none"}`,
   ];
   if (items) {
     lines.push(`queue (fetched ${items.fetchedAt}):`);
