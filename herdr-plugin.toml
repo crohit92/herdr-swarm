@@ -30,3 +30,8 @@ id = "create-work-item"
 title = "Create an Azure work item"
 description = "Create a work item assigned to you. Input comes from WORK_ITEM_* environment variables"
 command = ["bun", "run", "scripts/create-work-item.ts"]
+
+# Runs during `plugin install` from GitHub, before the plugin is registered.
+# A failure aborts the install. Installs the herdr-dev mod to ~/.claude/dev-mods.
+[[build]]
+command = ["bun", "run", "scripts/build-mod.ts"]
