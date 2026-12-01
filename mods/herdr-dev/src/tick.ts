@@ -146,6 +146,11 @@ async function afterFinish(ctx: Ctx, id: number, finished: { exitCode: number | 
     const prUrl = typeof reported?.prUrl === "string" ? reported.prUrl : "";
     ctx.notices = withoutKey(ctx.notices, `finish:${id}`);
     ctx.notices = withNotice(ctx.notices, { key: `done:${id}`, kind: "info", text: `#${id} is Done${prUrl ? `: ${prUrl}` : ""}` });
+    if (typeof reported?.mergeError === "string") {
+      ctx.notices = withNotice(ctx.notices, { key: `merge:${id}`, kind: "error", text: `#${id}: the pull request is open but was not merged: ${reported.mergeError}` });
+    } else {
+      ctx.notices = withoutKey(ctx.notices, `merge:${id}`);
+    }
     return `#${id} done`;
   }
   ctx.notices = withNotice(ctx.notices, { key: `finish:${id}`, kind: "error", text: `could not finish #${id}: ${runOutput(finished)}` });

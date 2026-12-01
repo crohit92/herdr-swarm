@@ -61,7 +61,21 @@ async function main(): Promise<void> {
 
   const next: Flag = { ...flag, status: "done", prUrl, updatedAt: new Date().toISOString() };
   await writeJson(paths.flag(dir, workItemId), next);
-  report({ ok: true, workItemId, prUrl });
+
+  // With auto-merge on, the pull request is merged now. A merge that fails leaves the PR open and
+  // the item Done; the error is reported so the merge can be done by hand.
+  const merge = project.autoMerge ? await mergePr(flag.worktree, prUrl) : { merged: false };
+  report({ ok: true, workItemId, prUrl, merged: merge.merged, ...(merge.error ? { mergeError: merge.error } : {}) });
+}
+
+// Merges the pull request. Returns the error instead of throwing, so the caller can report it.
+async function mergePr(cwd: string, prUrl: string): Promise<{ merged: boolean; error?: string }> {
+  const state = await run(["gh", "pr", "view", prUrl, "--json", "state", "--jq", ".state"], cwd);
+  if (state.exitCode !== 0) return { merged: false, error: `gh pr view failed: ${state.stderr.trim()}` };
+  if (state.stdout.trim() === "MERGED") return { merged: true };
+  const merge = await run(["gh", "pr", "merge", prUrl, "--merge"], cwd);
+  if (merge.exitCode !== 0) return { merged: false, error: `gh pr merge failed: ${merge.stderr.trim()}` };
+  return { merged: true };
 }
 
 // Looks for an open pull request from the branch into the base; creates one only if none exists.

@@ -134,6 +134,7 @@ export async function recordProject(prims: Prims): Promise<{ project: ActiveProj
     states: settings.states,
     azureOrg: settings.azureOrg,
     pickIntervalSeconds: settings.pickIntervalSeconds,
+    autoMerge: settings.autoMerge,
     stateDir: dir,
     startedAt: new Date().toISOString(),
   };

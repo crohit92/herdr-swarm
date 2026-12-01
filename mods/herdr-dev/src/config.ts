@@ -30,6 +30,7 @@ export type ProjectSettings = {
   maxAttempts: number;
   states: States;
   pickIntervalSeconds: number;
+  autoMerge: boolean;
 };
 
 // Throws an Error that names every missing or invalid key.
@@ -63,11 +64,17 @@ export function readProjectSettings(env: Record<string, string>): ProjectSetting
     errors.push("HERDR_DEV_PICK_INTERVAL_SECONDS must be an integer of at least 30");
   }
 
+  // Whether the finish step merges the pull request it opened. Off unless set to true.
+  const autoMergeRaw = (env.HERDR_DEV_AUTO_MERGE || "false").toLowerCase();
+  if (autoMergeRaw !== "true" && autoMergeRaw !== "false") errors.push("HERDR_DEV_AUTO_MERGE must be true or false");
+  const autoMerge = autoMergeRaw === "true";
+
   if (errors.length > 0) throw new Error(errors.join("; "));
   return {
     // The check above throws when it is missing, so this is never the empty fallback.
     azureOrg: env.AZURE_DEVOPS_ORG ?? "",
     pickIntervalSeconds,
+    autoMerge,
     intervalSeconds: interval,
     baseBranch: env.HERDR_DEV_BASE_BRANCH || "main",
     maxAttempts,

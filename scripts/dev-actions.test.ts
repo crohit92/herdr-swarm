@@ -53,7 +53,7 @@ describe("pure helpers", () => {
     expect(() => readProjectSettings({ AZURE_DEVOPS_ORG: "o", AZURE_DEVOPS_PROJECT: "p", ...STATES_ENV })).toThrow("HERDR_DEV_INTERVAL_SECONDS is required");
     expect(() => readProjectSettings({ AZURE_DEVOPS_ORG: "o", AZURE_DEVOPS_PROJECT: "p", HERDR_DEV_INTERVAL_SECONDS: "10", ...STATES_ENV })).toThrow("at least 30");
     const ok = readProjectSettings({ AZURE_DEVOPS_ORG: "o", AZURE_DEVOPS_PROJECT: "p", HERDR_DEV_INTERVAL_SECONDS: "60", ...STATES_ENV });
-    expect(ok).toEqual({ azureOrg: "o", intervalSeconds: 60, baseBranch: "main", maxAttempts: 3, states: STATES, pickIntervalSeconds: 60 });
+    expect(ok).toEqual({ autoMerge: false, azureOrg: "o", intervalSeconds: 60, baseBranch: "main", maxAttempts: 3, states: STATES, pickIntervalSeconds: 60 });
   });
 
   test("project settings: missing Azure keys are all named", () => {
@@ -182,6 +182,8 @@ esac
 case "$1 $2" in
   "pr list") if [ -f "$FAKE_DIR/pr-exists" ]; then echo "https://example.test/pr/1"; fi ;;
   "pr create") touch "$FAKE_DIR/pr-exists"; echo "https://example.test/pr/1" ;;
+  "pr view") echo "OPEN" ;;
+  "pr merge") if [ -f "$FAKE_DIR/merge-fails" ]; then echo "merge blocked by required checks" >&2; exit 1; fi; touch "$FAKE_DIR/merged" ;;
   *) echo "unexpected gh: $*" >&2; exit 2 ;;
 esac
 `,
@@ -309,6 +311,55 @@ esac
     const flag = JSON.parse(await readFile(paths.flag(stateDirPath, 5), "utf8"));
     expect(flag.status).toBe("done");
     expect(flag.prUrl).toBe("https://example.test/pr/1");
+  });
+
+  async function setAutoMerge(value: boolean): Promise<void> {
+    const file = paths.activeProject(stateDirPath);
+    const project = JSON.parse(await readFile(file, "utf8"));
+    await writeJson(file, { ...project, autoMerge: value });
+  }
+
+  async function finishItemFive(): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    const worktree = worktreePath(repo, 5);
+    await git(repo, "worktree", "add", "-b", "feature/wi-5-fix-login", worktree, "origin/main");
+    await writeFile(join(worktree, "fix.txt"), "fixed\n");
+    await git(worktree, "add", ".");
+    await git(worktree, "commit", "-m", "fix login");
+    await writeFile(join(root, "state-5"), "Doing\n");
+    await writeJson(paths.flag(stateDirPath, 5), {
+      workItemId: 5, status: "finishing", attempt: 1, branch: "feature/wi-5-fix-login", worktree, startedAt: "t", updatedAt: "t",
+    });
+    await writeJson(paths.result(stateDirPath, 5), { status: "success", summary: "fixed", commit: "abc" });
+    await writeJson(paths.request(stateDirPath, "finish"), { workItemId: 5 });
+    return runAction("dev-finish-work-item.ts");
+  }
+
+  test("finish with auto-merge on: the PR is merged and reported as merged", async () => {
+    await setAutoMerge(true);
+    const r = await finishItemFive();
+    expect(r.exitCode).toBe(0);
+    expect(existsSync(join(root, "merged"))).toBe(true);
+    expect(JSON.parse(r.stdout).merged).toBe(true);
+    expect(JSON.parse(r.stdout).mergeError).toBeUndefined();
+  });
+
+  test("finish with auto-merge on and a refused merge: the item is Done, the PR stays open, the error is reported", async () => {
+    await setAutoMerge(true);
+    await writeFile(join(root, "merge-fails"), "");
+    const r = await finishItemFive();
+    expect(r.exitCode).toBe(0);
+    expect(JSON.parse(r.stdout).merged).toBe(false);
+    expect(JSON.parse(r.stdout).mergeError).toContain("merge blocked by required checks");
+    expect(await azState(5)).toBe("Done");
+    expect(existsSync(join(root, "merged"))).toBe(false);
+  });
+
+  test("finish with auto-merge off: no merge is attempted", async () => {
+    await setAutoMerge(false);
+    const r = await finishItemFive();
+    expect(r.exitCode).toBe(0);
+    expect(existsSync(join(root, "merged"))).toBe(false);
+    expect(JSON.parse(r.stdout).merged).toBe(false);
   });
 
   test("finish: uncommitted changes stop it and the flag stays finishing", async () => {
