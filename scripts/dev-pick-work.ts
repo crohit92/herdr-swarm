@@ -17,7 +17,7 @@ import {
   fail,
   listFlags,
   loadActiveProject,
-  readOpenedPrs,
+  prStates,
   report,
   stateDir,
   writeJson,
@@ -31,10 +31,9 @@ async function decide(): Promise<Record<string, unknown>> {
   const project = await loadActiveProject(dir);
 
   // The pick gate first: nothing new is promoted while a build PR is not merged.
-  const prs = await readOpenedPrs(dir);
-  const prStates = new Map<string, string | undefined>();
-  for (const pr of prs) if (!prStates.has(pr.prUrl)) prStates.set(pr.prUrl, await azure.prState(pr.prUrl));
-  const blockers = unmergedPrs(prs, prStates);
+  const prs = await prStates(dir);
+  const prStateByUrl = new Map(prs.map((p) => [p.prUrl, p.state === "unknown" ? undefined : p.state]));
+  const blockers = unmergedPrs(prs, prStateByUrl);
   if (blockers.length > 0) {
     const waiting = blockers.map((b) => `#${b.workItemId} ${b.prUrl} (${b.state})`).join(", ");
     return { promoted: null, reason: `waiting for ${blockers.length} build PR(s) to be merged: ${waiting}`, eligible: [], blocked: [] };
@@ -62,7 +61,7 @@ async function decide(): Promise<Record<string, unknown>> {
     links,
     externalStates,
     flags,
-    prState: prStates,
+    prState: prStateByUrl,
     states: project.states,
     buffer: READY_BUFFER,
   });

@@ -4,6 +4,7 @@
 // one step. Each step runs one of the scripts that ship with the mod and waits for it to
 // finish, so a step's result is known in the same tick.
 
+import { buildGate } from "./gate";
 import { MAX_ITEMS } from "./limits";
 import type {
   ActiveProject,
@@ -107,17 +108,25 @@ export async function tick(io: Io, project: ActiveProject): Promise<TickResult> 
   let items = await io.readJson<WorkItems>("work-items.json");
   const age = items ? now - Date.parse(items.fetchedAt) : Number.POSITIVE_INFINITY;
   if (!items || !(age <= QUEUE_MAX_AGE_MS)) {
-    const fetched = await io.runScript(ACTIONS.fetch);
-    if (fetched.exitCode !== 0) {
-      ctx.notices = withNotice(ctx.notices, { key: "fetch", kind: "error", text: `could not refresh the queue: ${runOutput(fetched)}` });
-      return save(ctx, "fetch failed");
-    }
-    ctx.notices = withoutKey(ctx.notices, "fetch");
-    items = await io.readJson<WorkItems>("work-items.json");
-    if (!items) return save(ctx, "no queue yet");
+    const fresh = await refreshQueue(ctx);
+    if (!fresh.ok) return save(ctx, fresh.outcome);
+    items = fresh.items;
   }
 
   return judge(ctx, items);
+}
+
+// Runs the fetch script and reads the queue it wrote. Reports a failure as a notice.
+async function refreshQueue(ctx: Ctx): Promise<{ ok: true; items: WorkItems } | { ok: false; outcome: string }> {
+  const fetched = await ctx.io.runScript(ACTIONS.fetch);
+  if (fetched.exitCode !== 0) {
+    ctx.notices = withNotice(ctx.notices, { key: "fetch", kind: "error", text: `could not refresh the queue: ${runOutput(fetched)}` });
+    return { ok: false, outcome: "fetch failed" };
+  }
+  ctx.notices = withoutKey(ctx.notices, "fetch");
+  const items = await ctx.io.readJson<WorkItems>("work-items.json");
+  if (!items) return { ok: false, outcome: "no queue yet" };
+  return { ok: true, items };
 }
 
 // The full output of a failed action run, on one line for the notice. Stderr comes
@@ -157,8 +166,9 @@ async function afterFinish(ctx: Ctx, id: number, finished: { exitCode: number | 
   return `finish of #${id} failed`;
 }
 
-// Judges the flags and the queue, then starts at most one step.
-async function judge(ctx: Ctx, items: WorkItems): Promise<TickResult> {
+// Judges the flags and the queue, then starts at most one step. refreshed is set when the queue
+// was just fetched for this tick, so the judge does not fetch twice.
+async function judge(ctx: Ctx, items: WorkItems, refreshed = false): Promise<TickResult> {
   const { io, loop } = ctx;
   loop.lastJudgedFetchedAt = items.fetchedAt;
   // Conflicts and mismatches are recomputed on every judge; errors and info stay until replaced.
@@ -222,6 +232,27 @@ async function judge(ctx: Ctx, items: WorkItems): Promise<TickResult> {
       text: `#${top.id} is first in the queue but already has a flag (${flag.status}). Nothing else starts until you decide.`,
     });
     return save(ctx, `blocked: #${top.id} already has a flag`);
+  }
+
+  // The build gate: a new item starts only when every PR the loop opened is merged.
+  const gate = buildGate(items.prs, [...flags.values()]);
+  if (gate.unknown.length > 0) {
+    if (refreshed) return save(ctx, `waiting: the PR for #${gate.unknown[0]!.workItemId} is not in the queue`);
+    const fresh = await refreshQueue(ctx);
+    if (!fresh.ok) return save(ctx, fresh.outcome);
+    return judge(ctx, fresh.items, true);
+  }
+  if (gate.waiting.length > 0) {
+    for (const pr of gate.waiting) {
+      if (pr.state !== "CLOSED" && pr.state !== "unknown") continue;
+      ctx.notices = withNotice(ctx.notices, {
+        key: `pr-gate:${pr.workItemId}`,
+        kind: "conflict",
+        text: `the PR for #${pr.workItemId} (${pr.prUrl}) is ${pr.state === "CLOSED" ? "closed without merging" : "unreadable"}. No new item starts until it is merged, or its entry is removed from opened-prs.json in the state folder.`,
+      });
+    }
+    const list = gate.waiting.map((p) => `#${p.workItemId} (${p.state})`).join(", ");
+    return save(ctx, `waiting for the PR of ${list} to be merged`);
   }
 
   const attempts = await io.countArchives(top.id);

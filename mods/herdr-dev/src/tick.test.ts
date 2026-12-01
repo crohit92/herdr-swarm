@@ -564,3 +564,64 @@ describe("follow-up and helpers", () => {
     expect(text).toContain("previous attempt");
   });
 });
+
+describe("build gate", () => {
+  const doneWithPr = (id: number, prUrl: string) => flagAt(id, "done", T0, { prUrl });
+
+  test("an item whose PR is open holds back the next claim, and the outcome names the PR", async () => {
+    const io = new FakeIo();
+    io.setQueue([todo(3)], undefined);
+    io.files.set("work-items.json", { fetchedAt: new Date(T0).toISOString(), project: "A", items: [todo(3)], inProgress: [], prs: [{ workItemId: 1, prUrl: "u1", state: "OPEN" }] });
+    io.setFlag(doneWithPr(1, "u1"));
+    io.setLoop({ lastJudgedFetchedAt: OLD });
+    const r = await tick(io, PROJECT);
+    expect(io.ran).toEqual([]);
+    expect(r.outcome).toBe("waiting for the PR of #1 (OPEN) to be merged");
+  });
+
+  test("once the snapshot says the PR is merged, the next item is claimed", async () => {
+    const io = new FakeIo();
+    io.files.set("work-items.json", { fetchedAt: new Date(T0).toISOString(), project: "A", items: [todo(3)], inProgress: [], prs: [{ workItemId: 1, prUrl: "u1", state: "MERGED" }] });
+    io.setFlag(doneWithPr(1, "u1"));
+    io.setLoop({ lastJudgedFetchedAt: OLD });
+    io.on("dev-claim-work-item", claimOk);
+    const r = await tick(io, PROJECT);
+    expect(io.requests.get("claim")).toEqual({ workItemId: 3 });
+    expect(r.outcome).toBe("started the agent for #3");
+  });
+
+  test("a PR the snapshot does not list triggers one queue refresh, then decides", async () => {
+    const io = new FakeIo();
+    io.files.set("work-items.json", { fetchedAt: new Date(T0).toISOString(), project: "A", items: [todo(3)], inProgress: [], prs: [] });
+    io.setFlag(doneWithPr(1, "u1"));
+    io.setLoop({ lastJudgedFetchedAt: OLD });
+    io.on("dev-fetch-work-items", (f) => {
+      f.files.set("work-items.json", { fetchedAt: new Date(f.clock).toISOString(), project: "A", items: [todo(3)], inProgress: [], prs: [{ workItemId: 1, prUrl: "u1", state: "MERGED" }] });
+      return ok();
+    });
+    io.on("dev-claim-work-item", claimOk);
+    await tick(io, PROJECT);
+    expect(io.ran).toEqual(["dev-fetch-work-items", "dev-claim-work-item"]);
+  });
+
+  test("a closed PR holds back new work and raises a notice that says how to release it", async () => {
+    const io = new FakeIo();
+    io.files.set("work-items.json", { fetchedAt: new Date(T0).toISOString(), project: "A", items: [todo(3)], inProgress: [], prs: [{ workItemId: 1, prUrl: "u1", state: "CLOSED" }] });
+    io.setFlag(doneWithPr(1, "u1"));
+    io.setLoop({ lastJudgedFetchedAt: OLD });
+    await tick(io, PROJECT);
+    expect(io.ran).toEqual([]);
+    const notice = io.notices().find((n) => n.key === "pr-gate:1");
+    expect(notice?.kind).toBe("conflict");
+    expect(notice?.text).toContain("closed without merging");
+  });
+
+  test("without any build PR the gate does not hold a claim", async () => {
+    const io = new FakeIo();
+    io.setQueue([todo(3)], new Date(T0).toISOString());
+    io.setLoop({ lastJudgedFetchedAt: OLD });
+    io.on("dev-claim-work-item", claimOk);
+    await tick(io, PROJECT);
+    expect(io.requests.get("claim")).toEqual({ workItemId: 3 });
+  });
+});

@@ -26,11 +26,16 @@ export type WorkItem = {
 };
 
 // items: at most one To Do item, the next to start. inProgress: flagged items that are not done.
+// The state of one PR the build loop opened, as of the snapshot. state is OPEN, MERGED, CLOSED or unknown.
+export type PrSnapshot = { workItemId: number; prUrl: string; state: string };
+
 export type WorkItems = {
   fetchedAt: string;
   project: string;
   items: WorkItem[];
   inProgress: WorkItem[];
+  // Written by the fetch script. Absent in a queue written before the build gate existed.
+  prs?: PrSnapshot[];
 };
 
 // The Azure state names for the four logical states, from the project's .env.
