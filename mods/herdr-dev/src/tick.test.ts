@@ -14,6 +14,7 @@ const PROJECT: ActiveProject = {
   maxAttempts: 3,
   states: { notReady: "To Do", ready: "To Do", inProgress: "Doing", completed: "Done" },
   pickIntervalSeconds: 60,
+  autoMerge: false,
   stateDir: "/state",
   startedAt: "2026-11-26T09:00:00Z",
 };

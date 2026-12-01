@@ -50,6 +50,7 @@ export type ActiveProject = {
   states: States;
   azureOrg: string;
   pickIntervalSeconds: number;
+  autoMerge: boolean;
   stateDir: string;
   startedAt: string;
 };

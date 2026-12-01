@@ -65,6 +65,7 @@ export type ActiveProject = {
   maxAttempts: number;
   states: States;
   pickIntervalSeconds: number;
+  autoMerge: boolean;
   stateDir: string;
   startedAt: string;
 };
@@ -223,6 +224,11 @@ export function readProjectSettings(env: Record<string, string>): Omit<ActivePro
     errors.push("HERDR_DEV_PICK_INTERVAL_SECONDS must be an integer of at least 30");
   }
 
+  // Whether the finish step merges the pull request it opened. Off unless set to true.
+  const autoMergeRaw = (env.HERDR_DEV_AUTO_MERGE || "false").toLowerCase();
+  if (autoMergeRaw !== "true" && autoMergeRaw !== "false") errors.push("HERDR_DEV_AUTO_MERGE must be true or false");
+  const autoMerge = autoMergeRaw === "true";
+
   if (errors.length > 0) throw new DevError(errors.join("; "));
   return {
     azureOrg: env.AZURE_DEVOPS_ORG,
@@ -231,6 +237,7 @@ export function readProjectSettings(env: Record<string, string>): Omit<ActivePro
     maxAttempts,
     states,
     pickIntervalSeconds,
+    autoMerge,
   };
 }
 
