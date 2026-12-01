@@ -14,6 +14,7 @@ import {
   MAX_ITEMS,
   loadActiveProject,
   paths,
+  prStates,
   readFlag,
   report,
   stateDir,
@@ -40,12 +41,14 @@ try {
     if (!flag || flag.status === "done") continue;
     inProgress.push(await azure.show(id));
   }
+  const prs = await prStates(dir);
   const fetchedAt = new Date().toISOString();
   await writeJson(paths.workItems(dir), {
     fetchedAt,
     project: project.azureProject,
     items: ready,
     inProgress,
+    prs,
   });
   report({ ok: true, stateDir: dir, fetchedAt, ready: ready.map((i) => i.id), inProgress: inProgress.map((i) => i.id) });
 } catch (err) {

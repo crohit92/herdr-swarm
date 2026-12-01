@@ -46,6 +46,8 @@ export type WorkItems = {
   project: string;
   items: WorkItem[];
   inProgress: WorkItem[];
+  // The state of each PR the build loop opened, as of fetchedAt. The build loop waits for these.
+  prs?: PrSnapshot[];
 };
 
 // The Azure state names for the four logical states. Each comes from the project's .env.
@@ -124,6 +126,27 @@ export async function recordOpenedPr(dir: string, pr: OpenedPr): Promise<void> {
   if (recorded.some((p) => p.prUrl === pr.prUrl)) return;
   recorded.push(pr);
   await writeJson(join(dir, "opened-prs.json"), recorded);
+}
+
+// The state of every PR the build loop opened, read through gh. "unknown" when gh cannot read one.
+// A PR seen MERGED is kept in merged-prs.json and not asked again: a merge does not undo.
+export type PrSnapshot = { workItemId: number; prUrl: string; state: string };
+
+export async function prStates(dir: string): Promise<PrSnapshot[]> {
+  const cached = new Set((await readJson<string[]>(join(dir, "merged-prs.json"))) ?? []);
+  const snapshot: PrSnapshot[] = [];
+  const newlyMerged: string[] = [];
+  for (const pr of await readOpenedPrs(dir)) {
+    if (cached.has(pr.prUrl)) {
+      snapshot.push({ workItemId: pr.workItemId, prUrl: pr.prUrl, state: "MERGED" });
+      continue;
+    }
+    const state = (await azure.prState(pr.prUrl)) ?? "unknown";
+    if (state === "MERGED") newlyMerged.push(pr.prUrl);
+    snapshot.push({ workItemId: pr.workItemId, prUrl: pr.prUrl, state });
+  }
+  if (newlyMerged.length > 0) await writeJson(join(dir, "merged-prs.json"), [...cached, ...newlyMerged]);
+  return snapshot;
 }
 
 // Writes JSON through a temporary file, so a reader never sees half a file.
